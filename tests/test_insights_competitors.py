@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -163,10 +166,48 @@ class CompetitorTests(unittest.TestCase):
                                                              {"like_count": 20, "comments_count": 4}]}},
                           captured_on=1000)
         self.store.record(account["id"], {"followers_count": 1300, "media_count": 5}, captured_on=2000)
+        self.store.record(account["id"], {"followers_count": 1560, "media_count": 6}, captured_on=3000)
         entry = self.store.compare(1)[0]
-        self.assertEqual(entry["latest"]["followers"], 1300)
-        self.assertEqual(entry["follower_delta"], 300)
-        self.assertEqual(entry["latest"]["source_label"], "RESEARCHER_VERIFIED")
+        self.assertEqual(entry["latest"]["followers"], 1560)
+        self.assertEqual(entry["follower_delta"], 260)
+        self.assertEqual(entry["follower_growth_pct"], 20.0)
+        self.assertEqual(entry["snapshots"], 3)
+        self.assertEqual(entry["latest"]["source_label"], "META_API")
+        self.assertEqual(
+            entry["follower_history"],
+            [{"captured_on": 1000, "followers": 1000},
+             {"captured_on": 2000, "followers": 1300},
+             {"captured_on": 3000, "followers": 1560}],
+        )
+        self.assertEqual(entry["engagement_history"][0]["avg_likes"], 15.0)
+        self.assertEqual(entry["engagement_history"][0]["avg_comments"], 3.0)
+        self.assertAlmostEqual(entry["engagement_history"][0]["engagement_rate"], 1.8)
+
+    def test_removing_competitor_removes_only_its_snapshots(self):
+        self.store.add(1, "rival")
+        self.store.add(2, "rival")
+        first, second = self.store.list(1)[0], self.store.list(2)[0]
+        self.store.record(first["id"], {"followers_count": 100})
+        self.store.record(second["id"], {"followers_count": 200})
+
+        self.store.remove(1, first["id"])
+
+        self.assertEqual(self.store.list(1), [])
+        self.assertEqual(self.store.latest(first["id"]), None)
+        self.assertEqual(self.store.latest(second["id"])["followers"], 200)
+
+    def test_existing_researcher_label_is_migrated_to_meta_source(self):
+        self.store.add(1, "rival")
+        competitor_id = self.store.list(1)[0]["id"]
+        self.store.record(competitor_id, {"followers_count": 100})
+        self.store._db.execute(
+            "UPDATE competitor_snapshots SET source_label='RESEARCHER_VERIFIED'")
+        self.store._db.commit()
+
+        reopened = CompetitorStore(self.store.path)
+        self.addCleanup(reopened._db.close)
+
+        self.assertEqual(reopened.latest(competitor_id)["source_label"], "META_API")
 
     def test_fetch_public_uses_business_discovery(self):
         client = FakeClient({"business_discovery": {"followers_count": 500, "media_count": 2}})
@@ -214,7 +255,46 @@ class CompetitorHttpTests(unittest.TestCase):
         csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
         client.post("/app/competitors/add", data={"username": "rivalbrand", "csrf": csrf},
                     follow_redirects=False)
-        self.assertIn("rivalbrand", client.get("/app/competitors").text)
+        user = webapp.accounts.session_user(client.cookies.get(webapp.SESSION_COOKIE))
+        brand = webapp.market.brand_by_user(user["id"])
+        account = webapp.competitors.list(brand["id"])[0]
+        webapp.competitors.record(account["id"], {
+            "followers_count": 100,
+            "media": {"data": [{"like_count": 10, "comments_count": 2}]},
+        }, captured_on=1000)
+        webapp.competitors.record(account["id"], {
+            "followers_count": 120,
+            "media": {"data": [{"like_count": 12, "comments_count": 3}]},
+        }, captured_on=2000)
+        webapp.competitors.add(brand["id"], "secondrival")
+        second = webapp.competitors.list(brand["id"])[1]
+        webapp.competitors.record(second["id"], {"followers_count": 180}, captured_on=2000)
+        page = client.get("/app/competitors")
+        self.assertIn("rivalbrand", page.text)
+        self.assertIn("Competitor comparison", page.text)
+        self.assertIn("data-chart=", page.text)
+
+    def test_invalid_competitor_username_is_rejected(self):
+        client = self._signup("brand-invalid@example.com", "brand")
+        csrf = re.search(
+            'name="csrf" value="([^"]+)"',
+            client.get("/app/brand/profile").text,
+        ).group(1)
+        client.post(
+            "/app/brand/profile",
+            data={"brand_name": "Invalid Brand", "category": "Tech", "csrf": csrf},
+            follow_redirects=False,
+        )
+        csrf = re.search(
+            'name="csrf" value="([^"]+)"',
+            client.get("/app/competitors").text,
+        ).group(1)
+        response = client.post(
+            "/app/competitors/add",
+            data={"username": "invalid username", "csrf": csrf},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("valid public Instagram username", response.text)
 
     def test_creator_cannot_open_competitors(self):
         client = self._signup("creator-comp@example.com", "creator")
@@ -311,6 +391,30 @@ class MetaErrorTests(unittest.TestCase):
         self.assertEqual(entries["rivalok"]["last_error"], "")
         self.assertIn("rivalbad", entries["rivalbad"]["last_error"])
         self.assertIsNotNone(entries["rivalbad"]["last_attempt_at"])
+
+    def test_competitor_refresh_renews_expired_token_when_configured(self):
+        brand_owner = webapp.accounts.create_user("refresh-brand@example.com", "password123",
+                                                  "brand", "Refresh Brand")
+        brand = webapp.market.upsert_brand(brand_owner["id"], brand_name="Refresh",
+                                           category="Tech")
+        account = webapp.social.connect(
+            "brand", brand["id"], "502", "refreshbrand", "BUSINESS", "expired-token",
+            expires_at=int(time.time()) - 1)
+        webapp.competitors.add(brand["id"], "rivalrefresh")
+        stub = RouteStub([
+            ("refresh_access_token", {"access_token": "renewed-token", "expires_in": 3600}, 200),
+            ("rivalrefresh", {"business_discovery": {"username": "rivalrefresh",
+                                                      "followers_count": 90}}, 200),
+        ])
+        with patch.object(
+            webapp._web(), "settings", SimpleNamespace(meta_app_secret="secret")
+        ):
+            result = webapp.refresh_competitors(brand["id"], client=stub)
+
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(stub.calls[0][1]["access_token"], "expired-token")
+        self.assertEqual(stub.calls[1][1]["access_token"], "renewed-token")
+        self.assertEqual(webapp.social.token(account["id"]), "renewed-token")
 
     def test_competitor_auth_failure_stops_and_marks_sync(self):
         brand_owner = webapp.accounts.create_user("meta-brand2@example.com", "password123",

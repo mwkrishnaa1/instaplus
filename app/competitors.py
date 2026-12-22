@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS competitor_snapshots (
 );
 """
 
-LABEL = "RESEARCHER_VERIFIED"
+LABEL = "META_API"
 
 
 class CompetitorStore:
@@ -41,6 +41,9 @@ class CompetitorStore:
                             ("last_attempt_at", "INTEGER"),
                             ("last_success_at", "INTEGER")):
             ensure_column(self._db, "competitor_accounts", column, ddl)
+        self._db.execute(
+            "UPDATE competitor_snapshots SET source_label=? WHERE source_label='RESEARCHER_VERIFIED'",
+            (LABEL,))
         self._db.commit()
 
     def add(self, brand_id: int, username: str) -> bool:
@@ -58,9 +61,13 @@ class CompetitorStore:
         return True
 
     def remove(self, brand_id: int, competitor_id: int) -> None:
-        self._db.execute("DELETE FROM competitor_accounts WHERE id=? AND brand_id=?",
-                         (competitor_id, brand_id))
-        self._db.commit()
+        with self._db:
+            self._db.execute(
+                "DELETE FROM competitor_snapshots WHERE competitor_id IN "
+                "(SELECT id FROM competitor_accounts WHERE id=? AND brand_id=?)",
+                (competitor_id, brand_id))
+            self._db.execute("DELETE FROM competitor_accounts WHERE id=? AND brand_id=?",
+                             (competitor_id, brand_id))
 
     def list(self, brand_id: int) -> list[dict[str, Any]]:
         rows = self._db.execute(
@@ -89,7 +96,7 @@ class CompetitorStore:
     def history(self, competitor_id: int, limit: int = 30) -> list[dict[str, Any]]:
         rows = self._db.execute(
             "SELECT * FROM competitor_snapshots WHERE competitor_id=?"
-            " ORDER BY captured_on DESC LIMIT ?", (competitor_id, limit)).fetchall()
+            " ORDER BY captured_on DESC, id DESC LIMIT ?", (competitor_id, limit)).fetchall()
         return [dict(r) for r in rows]
 
     def record(self, competitor_id: int, data: dict[str, Any],
@@ -115,12 +122,41 @@ class CompetitorStore:
         out = []
         for account in self.list(brand_id):
             latest = self.latest(account["id"])
-            history = self.history(account["id"], 2)
+            history = self.history(account["id"], 30)
             delta = None
-            if len(history) == 2 and history[0]["followers"] and history[1]["followers"]:
+            growth_pct = None
+            if (len(history) >= 2 and history[0]["followers"] is not None
+                    and history[1]["followers"] is not None):
                 delta = history[0]["followers"] - history[1]["followers"]
+                if history[1]["followers"] > 0:
+                    growth_pct = delta / history[1]["followers"] * 100
+            snapshot_count = self._db.execute(
+                "SELECT COUNT(*) AS count FROM competitor_snapshots WHERE competitor_id=?",
+                (account["id"],)).fetchone()["count"]
+            follower_history = [
+                {"captured_on": snapshot["captured_on"], "followers": snapshot["followers"]}
+                for snapshot in reversed(history) if snapshot["followers"] is not None
+            ]
+            engagement_history = []
+            for snapshot in reversed(history):
+                likes = snapshot["avg_likes"]
+                comments = snapshot["avg_comments"]
+                followers = snapshot["followers"]
+                engagement_rate = None
+                if (likes is not None or comments is not None) and followers:
+                    engagement_rate = (
+                        (float(likes or 0) + float(comments or 0)) / float(followers) * 100
+                    )
+                engagement_history.append({
+                    "captured_on": snapshot["captured_on"],
+                    "avg_likes": likes,
+                    "avg_comments": comments,
+                    "engagement_rate": engagement_rate,
+                })
             out.append({"account": account, "latest": latest, "follower_delta": delta,
-                        "snapshots": len(history)})
+                        "follower_growth_pct": growth_pct, "snapshots": snapshot_count,
+                        "follower_history": follower_history,
+                        "engagement_history": engagement_history})
         return out
 
 

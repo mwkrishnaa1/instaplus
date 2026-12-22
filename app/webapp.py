@@ -724,12 +724,28 @@ def refresh_competitors(brand_id: int, client: Any = None) -> dict[str, Any]:
     account = social.account("brand", brand_id)
     if account is None:
         return {"updated": 0, "errors": ["no connected brand account"]}
-    token = social.token(account["id"])
-    if token is None:
-        return {"updated": 0, "errors": ["brand token expired or revoked"]}
     import httpx
     updated, errors = 0, []
+    refresh_enabled = bool(_web().settings.meta_app_secret)
     with (httpx.Client(timeout=30) if client is None else _nullcontext(client)) as client:
+        token = social.token(account["id"])
+        if token is None and refresh_enabled:
+            stale = social.token(account["id"], allow_expired=True)
+            if stale:
+                try:
+                    body = refresh_token(client, stale)
+                    token = body["access_token"]
+                    social.replace_token(
+                        account["id"], token,
+                        int(time.time()) + int(body.get("expires_in", 0) or 0) or None)
+                except InstagramError as exc:
+                    social.mark_sync(account["id"], "FAILED", exc.reconnect_hint)
+                    if exc.auth_failed:
+                        social.mark_status(account["id"], "REVOKED")
+                    return {"updated": 0, "errors": [exc.reconnect_hint]}
+        if token is None:
+            social.mark_sync(account["id"], "FAILED", "token expired or revoked")
+            return {"updated": 0, "errors": ["brand token expired or revoked"]}
         for entry in competitors.list(brand_id):
             try:
                 data = fetch_public(client, token, account["ig_user_id"], entry["ig_username"])
@@ -739,6 +755,7 @@ def refresh_competitors(brand_id: int, client: Any = None) -> dict[str, Any]:
                 errors.append(detail)
                 if exc.auth_failed:
                     social.mark_sync(account["id"], "FAILED", exc.reconnect_hint)
+                    social.mark_status(account["id"], "REVOKED")
                     break
                 continue
             except Exception as exc:
@@ -1672,10 +1689,42 @@ async def competitors_add(request: Request) -> Response:
     brand = market.brand_by_user(user["id"])
     form = await request.form()
     if brand and _check_csrf(request, form):
-        username = str(form.get("username", ""))
+        username = str(form.get("username", "")).strip().lstrip("@").lower()
+        import re
+        if not re.fullmatch(r"[a-z0-9._]{1,30}", username):
+            return render(request, "competitors.html", brand=brand,
+                          entries=competitors.compare(brand["id"]),
+                          error="Enter a valid public Instagram username.",
+                          configured=True)
         if competitors.add(brand["id"], username):
+            competitor = next(
+                (item for item in competitors.list(brand["id"])
+                 if item["ig_username"] == username),
+                None,
+            )
+            account = social.account("brand", brand["id"])
+            if competitor and account:
+                token = social.token(account["id"])
+                if token:
+                    import httpx
+                    try:
+                        with httpx.Client(timeout=30) as client:
+                            data = fetch_public(
+                                client, token, account["ig_user_id"], username)
+                        if data:
+                            competitors.record(competitor["id"], data)
+                            competitors.record_attempt(competitor["id"])
+                    except InstagramError as exc:
+                        competitors.record_attempt(
+                            competitor["id"], f"@{username}: {exc.reconnect_hint}")
+                        if exc.auth_failed:
+                            social.mark_sync(account["id"], "FAILED", exc.reconnect_hint)
+                            social.mark_status(account["id"], "REVOKED")
+                    except Exception as exc:
+                        competitors.record_attempt(
+                            competitor["id"], f"@{username}: {type(exc).__name__}: {exc}")
             market.audit(user["id"], "competitor_added", "competitor", None,
-                         {"username": username.lstrip("@").lower()})
+                         {"username": username})
     return go("/app/competitors")
 
 

@@ -18,6 +18,31 @@
 </div>
 {% if error %}<div class="alert alert-error">{{ icon('alert', 16) }}<span>{{ error }}</span></div>{% endif %}
 
+{% set comparison = namespace(followers=[], labels=[], engagement=[]) %}
+{% for entry in entries %}
+  {% if entry.latest and entry.latest.followers is not none %}
+    {% set _ = comparison.followers.append(entry.latest.followers) %}
+    {% set _ = comparison.labels.append('@' ~ entry.account.ig_username) %}
+    {% if entry.latest.followers > 0 and (entry.latest.avg_likes is not none or entry.latest.avg_comments is not none) %}
+      {% set likes = entry.latest.avg_likes or 0 %}
+      {% set comments = entry.latest.avg_comments or 0 %}
+      {% set _ = comparison.engagement.append((likes + comments) / entry.latest.followers * 100) %}
+    {% else %}
+      {% set _ = comparison.engagement.append(none) %}
+    {% endif %}
+  {% endif %}
+{% endfor %}
+{% if comparison.followers|length > 1 %}
+<section class="panel mb-3">
+  <div class="panel-head">
+    <div><h2>Competitor comparison</h2><p>Latest available public snapshots</p></div>
+    <span class="badge badge-indigo">{{ comparison.followers|length }} accounts</span>
+  </div>
+  <div data-chart='{{ {"type": "bar", "values": comparison.followers, "labels": comparison.labels, "label": "Latest follower count comparison", "height": 240}|tojson }}'></div>
+  <div class="chart-legend"><span><span class="dot violet"></span>Followers</span><span class="muted">Stored Meta API snapshots</span></div>
+</section>
+{% endif %}
+
 <div class="grid-side">
   <section class="panel">
     <div class="panel-head"><h2>Add a competitor</h2></div>
@@ -49,12 +74,34 @@
         <div class="grid-4" style="gap:10px">
           <div class="stat" style="padding:12px"><span class="stat-label">Followers</span><div class="stat-value" style="font-size:1.25rem">{{ entry.latest.followers }}</div></div>
           <div class="stat" style="padding:12px"><span class="stat-label">Media</span><div class="stat-value" style="font-size:1.25rem">{{ entry.latest.media_count }}</div></div>
-          <div class="stat" style="padding:12px"><span class="stat-label">Avg likes</span><div class="stat-value" style="font-size:1.25rem">{{ entry.latest.avg_likes or '—' }}</div></div>
-          <div class="stat" style="padding:12px"><span class="stat-label">Avg comments</span><div class="stat-value" style="font-size:1.25rem">{{ entry.latest.avg_comments or '—' }}</div></div>
+          <div class="stat" style="padding:12px"><span class="stat-label">Avg likes · latest posts</span><div class="stat-value" style="font-size:1.25rem">{{ entry.latest.avg_likes if entry.latest.avg_likes is not none else '—' }}</div></div>
+          <div class="stat" style="padding:12px"><span class="stat-label">Avg comments · latest posts</span><div class="stat-value" style="font-size:1.25rem">{{ entry.latest.avg_comments if entry.latest.avg_comments is not none else '—' }}</div></div>
         </div>
+        <p class="muted" style="font-size:.74rem">Engagement averages use available metrics from up to the 12 latest posts returned by Meta.</p>
+        {% if entry.follower_history|length > 1 %}
+        <section class="mt-2">
+          <div class="panel-head"><h3>Follower history</h3><span class="muted">{{ entry.follower_history|length }} stored points</span></div>
+          <div data-chart='{{ {"type": "line", "values": entry.follower_history|map(attribute="followers")|list, "labels": entry.follower_history|map(attribute="captured_on")|map("datetimeformat")|list, "label": "Follower history for @" ~ entry.account.ig_username, "height": 210}|tojson }}'></div>
+          <div class="chart-legend"><span><span class="dot violet"></span>Followers</span><span class="muted">Stored snapshots only · no interpolation</span></div>
+        </section>
+        {% endif %}
+        {% set engagement_points = entry.engagement_history|selectattr('engagement_rate', 'ne', none)|list %}
+        {% if engagement_points|length > 1 %}
+        <section class="mt-2">
+          <div class="panel-head"><h3>Engagement trend</h3><span class="muted">{{ engagement_points|length }} stored points</span></div>
+          <div data-chart='{{ {"type": "line", "values": engagement_points|map(attribute="engagement_rate")|list, "labels": engagement_points|map(attribute="captured_on")|map("datetimeformat")|list, "label": "Engagement rate for @" ~ entry.account.ig_username, "height": 210}|tojson }}'></div>
+          <div class="chart-legend"><span><span class="dot violet"></span>Latest-post engagement rate</span><span class="muted">(likes + comments) / followers × 100</span></div>
+        </section>
+        {% endif %}
         <div class="row mt-2">
           <span class="badge badge-indigo">{{ entry.latest.source_label }}</span>
-          {% if entry.follower_delta is not none %}<span class="badge {{ 'badge-green' if entry.follower_delta >= 0 else 'badge-rose' }}">{{ '%+d'|format(entry.follower_delta) }} since previous</span>{% endif %}
+          {% if entry.account.last_success_at %}
+          <span class="badge badge-green">Last successful refresh {{ entry.account.last_success_at|datetimeformat }}</span>
+          {% else %}
+          <span class="badge badge-rose">Never refreshed successfully</span>
+          {% endif %}
+          {% if entry.follower_delta is not none %}<span class="badge {{ 'badge-green' if entry.follower_delta >= 0 else 'badge-rose' }}">{{ '%+d'|format(entry.follower_delta) }} followers since previous</span>{% endif %}
+          {% if entry.follower_growth_pct is not none %}<span class="badge {{ 'badge-green' if entry.follower_growth_pct >= 0 else 'badge-rose' }}">{{ '%+.1f'|format(entry.follower_growth_pct) }}% since previous</span>{% endif %}
           <span class="muted" style="font-size:.74rem">Captured {{ entry.latest.captured_on|datetimeformat }}</span>
         </div>
         {% else %}

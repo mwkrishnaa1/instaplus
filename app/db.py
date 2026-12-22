@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Iterable
 
 DDL_REWRITES = (
@@ -91,6 +92,21 @@ class PostgresConnection:
 
     def commit(self) -> None:
         self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None,
+                 exc_value: BaseException | None,
+                 traceback: TracebackType | None) -> bool:
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        return False
 
     def close(self) -> None:
         self._conn.close()
