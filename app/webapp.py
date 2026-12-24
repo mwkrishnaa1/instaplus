@@ -1629,10 +1629,10 @@ async def meta_deauthorize(request: Request) -> Response:
     if payload is None:
         return JSONResponse({"status": "invalid signed request"}, status_code=400)
     ig_user_id = str(payload.get("user_id") or "")
-    account = social.account_by_ig_user_id(ig_user_id) if ig_user_id else None
-    if account:
-        social.mark_status(account["id"], "REVOKED")
-        social.disconnect(account["owner_type"], account["owner_id"])
+    matches = social.accounts_by_ig_user_id(ig_user_id) if ig_user_id else []
+    for account in matches:
+        social.revoke_account(account["id"])
+        evidence.delete_owner(account["owner_type"], account["owner_id"])
     return JSONResponse({"status": "ok"})
 
 
@@ -1643,10 +1643,10 @@ async def meta_data_deletion(request: Request) -> Response:
     if payload is None:
         return JSONResponse({"status": "invalid signed request"}, status_code=400)
     ig_user_id = str(payload.get("user_id") or "")
-    account = social.account_by_ig_user_id(ig_user_id) if ig_user_id else None
-    if account:
+    matches = social.accounts_by_ig_user_id(ig_user_id) if ig_user_id else []
+    for account in matches:
         evidence.delete_owner(account["owner_type"], account["owner_id"])
-        social.disconnect(account["owner_type"], account["owner_id"])
+        social.delete_account(account["id"])
     confirmation = secrets.token_urlsafe(18)
     return JSONResponse({
         "url": f"/privacy/data-deletion/{confirmation}",
