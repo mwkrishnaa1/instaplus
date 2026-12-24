@@ -27,6 +27,7 @@ from .evidence import EvidenceStore
 from .insights import audience_report, content_report, recommendations
 from .instagram import (
     InstagramError,
+    assigned_instagram_accounts,
     authorize_url,
     exchange_code,
     refresh_token,
