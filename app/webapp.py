@@ -1532,7 +1532,13 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
                 str(profile.get("account_type", "PROFESSIONAL")), token,
                 "instagram_basic,instagram_manage_insights", None)
             social.mark_sync(account["id"], "OK")
-    except (InstagramError, KeyError, httpx.HTTPError):
+    except (InstagramError, KeyError, httpx.HTTPError) as exc:
+        log.warning(
+            "Instagram OAuth callback failed type=%s status=%s code=%s",
+            type(exc).__name__,
+            getattr(exc, "status", None),
+            getattr(exc, "code", None),
+        )
         return render(request, "instagram.html", account=None, configured=True, coverage={},
                       profile_ready=True,
                       error="Connection failed. Verify the Meta configuration and account permissions.")
