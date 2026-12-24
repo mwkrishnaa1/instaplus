@@ -129,7 +129,12 @@ class Scheduler:
         self.handler = handler
         self.interval = interval
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def wake(self) -> None:
+        """Wake the worker after a newly queued job instead of waiting a full interval."""
+        self._wake.set()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -139,6 +144,7 @@ class Scheduler:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
@@ -149,4 +155,5 @@ class Scheduler:
                 self.jobs.run_pending(self.handler)
             except Exception as exc:  # noqa: BLE001 - keep the background loop alive
                 log.error("background job scheduler iteration failed (%s)", type(exc).__name__)
-            self._stop.wait(self.interval)
+            self._wake.wait(self.interval)
+            self._wake.clear()
