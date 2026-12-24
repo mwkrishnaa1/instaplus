@@ -184,6 +184,55 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(creator_client.get(f"/app/collaborations/{collab['id']}").status_code, 200)
         self.assertEqual(creator_client.get("/app/analytics", follow_redirects=False).status_code, 303)
 
+
+    def test_brand_cannot_modify_another_brands_collaboration(self) -> None:
+        owner = TestClient(webapp._web().app)
+        outsider = TestClient(webapp._web().app)
+        creator = TestClient(webapp._web().app)
+        self._signup(owner, "owner-security@example.com", "brand")
+        self._signup(outsider, "outsider-security@example.com", "brand")
+        self._signup(creator, "creator-security@example.com", "creator")
+
+        self._post(owner, "/app/brand/profile", "/app/brand/profile",
+                   {"brand_name": "Owner", "category": "Beauty"})
+        self._post(outsider, "/app/brand/profile", "/app/brand/profile",
+                   {"brand_name": "Outsider", "category": "Beauty"})
+        self._post(creator, "/app/creator/profile", "/app/creator/profile",
+                   {"ig_username": "security_creator", "display_name": "Creator",
+                    "category": "Beauty", "followers": "1000"})
+
+        owner_user = webapp.accounts.authenticate("owner-security@example.com", "password123")
+        owner_brand = webapp.market.brand_by_user(owner_user["id"])
+        creator_user = webapp.accounts.authenticate("creator-security@example.com", "password123")
+        creator_profile = webapp.market.creator_by_user(creator_user["id"])
+        campaign = webapp.market.create_campaign(
+            owner_brand["id"], title="Security test", description="Test",
+            category="Beauty", budget_cents=100000, deliverables="1 reel",
+            starts_at="2026-01-01", ends_at="2026-02-01")
+        application = webapp.market.apply(campaign["id"], creator_profile["id"], "test")
+        webapp.market.decide_application(application["id"], "ACCEPTED", 50000)
+        collab = webapp.market.collaborations_for_creator(creator_profile["id"])[0]
+        webapp.market.add_deliverable(collab["id"], "reel", "https://example.com/reel")
+        deliverable = webapp.market.deliverables(collab["id"])[0]
+
+        outsider_approve = self._post(
+            outsider, f"/app/deliverables/{deliverable['id']}/approve",
+            "/app/brand/profile", {})
+        outsider_attribution = self._post(
+            outsider, f"/app/collaborations/{collab['id']}/attribution",
+            "/app/brand/profile", {"followers": "999"})
+        self.assertEqual(outsider_approve.status_code, 303)
+        self.assertEqual(outsider_attribution.status_code, 303)
+        self.assertNotEqual(webapp.market.deliverables(collab["id"])[0]["status"], "APPROVED")
+        self.assertNotEqual(webapp.market.collaboration(collab["id"])["attributed_followers"], 999)
+
+        self._post(owner, f"/app/deliverables/{deliverable['id']}/approve",
+                   "/app/brand/profile", {})
+        self._post(owner, f"/app/collaborations/{collab['id']}/attribution",
+                   "/app/brand/profile", {"followers": "999"})
+        self.assertEqual(webapp.market.deliverables(collab["id"])[0]["status"], "APPROVED")
+        self.assertEqual(webapp.market.collaboration(collab["id"])["attributed_followers"], 999)
+
     def test_csrf_rejected(self) -> None:
         client = TestClient(webapp._web().app)
         client.get("/signup")
