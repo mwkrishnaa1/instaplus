@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.db import Migrations, _is_production_environment, connect, is_postgres
 
@@ -98,17 +99,59 @@ def main() -> int:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--status", action="store_true")
     action.add_argument("--apply", action="store_true")
+    action.add_argument("--render-test-apply", action="store_true",
+                        help="apply only to the allowlisted instaplus-import test database")
+    action.add_argument("--render-test-status", action="store_true",
+                        help="show status only for the allowlisted instaplus-import test database")
     parser.add_argument("--confirm-apply", action="store_true")
     parser.add_argument("--confirm-production-migrations", action="store_true")
     parser.add_argument("--confirm-production-read-only", action="store_true")
     parser.add_argument("--approval-reference", default="")
     args = parser.parse_args()
 
-    url = os.environ.get("MIGRATION_TARGET_DATABASE_URL", "").strip()
-    if not url:
-        print("MIGRATION_TARGET_DATABASE_URL is required; no fallback is used.")
-        return 2
+    render_test_apply = args.render_test_apply
+    render_test_status = args.render_test_status
+    render_test_mode = render_test_apply or render_test_status
     production = _is_production_environment()
+
+    if render_test_mode:
+        # This one-off exception is intentionally bound to one Render test
+        # service and one disposable database. Never broaden this allowlist.
+        if os.environ.get("RENDER_SERVICE_ID", "").strip() != "srv-dcme86f40ujc73am3300":
+            print("render test migration rejected (service allowlist)")
+            return 2
+        if os.environ.get("ISG_RENDER_TEST_MIGRATIONS") != "1":
+            print("render test migration rejected (explicit opt-in missing)")
+            return 2
+        url = os.environ.get("DATABASE_URL", "").strip()
+        try:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower()
+            database = parsed.path.lstrip("/").lower()
+        except ValueError:
+            print("render test migration rejected (database URL malformed)")
+            return 2
+        allowed_hosts = {
+            "dpg-dcmeb3142hec73eb3k10-a",
+            "dpg-dcmeb3142hec73eb3k10-a.singapore-postgres.render.com",
+        }
+        if (parsed.scheme not in {"postgres", "postgresql"}
+                or host not in allowed_hosts
+                or database != "instaplus_test_db"
+                or parsed.fragment):
+            print("render test migration rejected (database allowlist)")
+            return 2
+        args.apply = render_test_apply
+        args.status = render_test_status
+        args.confirm_apply = render_test_apply
+        args.confirm_production_migrations = render_test_apply
+        args.confirm_production_read_only = render_test_status
+        args.approval_reference = "render-test-allowlist:srv-dcme86f40ujc73am3300"
+    else:
+        url = os.environ.get("MIGRATION_TARGET_DATABASE_URL", "").strip()
+        if not url:
+            print("MIGRATION_TARGET_DATABASE_URL is required; no fallback is used.")
+            return 2
     if args.apply and not args.confirm_apply:
         print("migration application requires --confirm-apply.")
         return 2
