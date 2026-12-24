@@ -839,6 +839,20 @@ def _profile_ready(user: Any) -> bool:
     return bool(owner_id)
 
 
+def enqueue_account_sync(account_id: int, source: str = "manual") -> bool:
+    """Persist a tenant-owned sync request and wake the background worker."""
+    bucket = int(time.time() // 15)
+    queued = jobs.enqueue(
+        "sync_account", f"{source}-sync:{int(account_id)}:{bucket}",
+        {"account_id": int(account_id)},
+    )
+    if queued:
+        social.mark_queued(int(account_id))
+        if scheduler is not None:
+            scheduler.wake()
+    return queued
+
+
 def sync_one(account: dict[str, Any], client: Any = None) -> dict[str, Any]:
     """Sync one connected account, refreshing an expired token when possible."""
     import httpx
@@ -1529,14 +1543,13 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
             instagram_id = str(selected.get("id") or "")
             if not instagram_id:
                 raise InstagramError("Meta returned an assigned Instagram account without an ID")
-            phase = "sync_account"
-            result = sync_account(client, token, evidence, pending["owner_type"], pending["owner_id"], instagram_id)
-            profile = result.get("profile", {})
-            account = social.connect(pending["owner_type"], pending["owner_id"], instagram_id,
-                str(profile.get("username") or selected.get("username") or ""),
-                str(profile.get("account_type", "PROFESSIONAL")), token,
+            account = social.connect(
+                pending["owner_type"], pending["owner_id"], instagram_id,
+                str(selected.get("username") or ""), "PROFESSIONAL", token,
                 "instagram_basic,instagram_manage_insights", None)
-            social.mark_sync(account["id"], "OK")
+            # Profile, media and insights are fetched by the durable worker so a
+            # slow Meta API cannot hold the OAuth callback open.
+            enqueue_account_sync(account["id"], source="oauth")
     except (InstagramError, KeyError, httpx.HTTPError) as exc:
         payload = getattr(exc, "payload", None)
         meta_error = payload.get("error", {}) if isinstance(payload, dict) else {}
@@ -1567,21 +1580,9 @@ async def instagram_sync(request: Request) -> Response:
     account = social.account(kind, owner_id) if owner_id else None
     if account is None or not _check_csrf(request, form):
         return go("/app/instagram")
-    try:
-        result = sync_one(account)
-        market.audit(user["id"], "instagram_synced", "social_account", account["id"],
-                     {"metrics": result["metrics"]})
-    except InstagramError as exc:
-        hint = (
-            "Instagram rate limit reached; try again later."
-            if exc.rate_limited
-            else exc.reconnect_hint
-        )
-        return render(request, "instagram.html", account=social.account(kind, owner_id),
-                      configured=True, coverage=evidence.coverage(kind, owner_id),
-                      media=evidence.media(kind, owner_id, 25),
-                      sync_history=social.sync_history(account["id"]),
-                      profile_ready=True, error=f"Sync failed: {hint}")
+    queued = enqueue_account_sync(account["id"], source="manual")
+    if queued:
+        market.audit(user["id"], "instagram_sync_queued", "social_account", account["id"])
     return go("/app/instagram")
 
 
