@@ -1510,12 +1510,14 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
     web = _web()
     redirect_uri = web.settings.meta_redirect_uri or str(request.url_for("instagram_callback"))
     import httpx
+    phase = "token_exchange"
     try:
         with httpx.Client(timeout=30) as client:
             token_body = exchange_code(client, web.settings.meta_app_id,
                                        web.settings.meta_app_secret,
                                        redirect_uri, code)
             token = token_body["access_token"]
+            phase = "assigned_instagram_accounts"
             assigned = assigned_instagram_accounts(client, token)
             if not assigned:
                 raise InstagramError("No Instagram account was shared in the Meta login configuration")
@@ -1525,6 +1527,7 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
             instagram_id = str(selected.get("id") or "")
             if not instagram_id:
                 raise InstagramError("Meta returned an assigned Instagram account without an ID")
+            phase = "sync_account"
             result = sync_account(client, token, evidence, pending["owner_type"], pending["owner_id"], instagram_id)
             profile = result.get("profile", {})
             account = social.connect(pending["owner_type"], pending["owner_id"], instagram_id,
@@ -1533,11 +1536,17 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
                 "instagram_basic,instagram_manage_insights", None)
             social.mark_sync(account["id"], "OK")
     except (InstagramError, KeyError, httpx.HTTPError) as exc:
+        payload = getattr(exc, "payload", None)
+        meta_error = payload.get("error", {}) if isinstance(payload, dict) else {}
         log.warning(
-            "Instagram OAuth callback failed type=%s status=%s code=%s",
+            "Instagram OAuth callback failed phase=%s type=%s status=%s code=%s subcode=%s meta_type=%s meta_message=%s",
+            phase,
             type(exc).__name__,
             getattr(exc, "status", None),
             getattr(exc, "code", None),
+            meta_error.get("error_subcode") if isinstance(meta_error, dict) else None,
+            meta_error.get("type") if isinstance(meta_error, dict) else None,
+            str(meta_error.get("message", ""))[:300] if isinstance(meta_error, dict) else "",
         )
         return render(request, "instagram.html", account=None, configured=True, coverage={},
                       profile_ready=True,
