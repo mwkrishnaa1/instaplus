@@ -135,8 +135,8 @@ class MediaInsightTests(unittest.TestCase):
             ("/m1/insights", {"data": [{"name": "reach", "values": [{"value": 900}]},
                                        {"name": "impressions", "values": [{"value": 1500}]}]}),
             ("/m2/insights", {"data": [{"name": "reach", "values": [{"value": 300}]}]}),
-            ("/179/insights", {"data": []}),
-            ("/179", {"id": "179", "user_id": "179", "username": "noreach", "account_type": "MEDIA_CREATOR",
+            ("/178/insights", {"data": []}),
+            ("/178", {"id": "178", "user_id": "178", "username": "reachuser", "account_type": "MEDIA_CREATOR",
                      "followers_count": 5000, "follows_count": 100, "media_count": 2}),
         ])
         result = sync_account(client, "token", evidence, "creator", 77, "178")
