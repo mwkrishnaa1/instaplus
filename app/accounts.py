@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import hashlib
-import sqlite3
 import os
 import secrets
 import threading
 import time
 from pathlib import Path
-
-from .db import connect
 from typing import Any
+
+from .db import Migrations, connect, integrity_error_types
 
 ROLES = ("creator", "brand", "admin")
 PBKDF2_ROUNDS = 240_000
@@ -50,10 +49,9 @@ class AccountStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
+        Migrations(self._db, "accounts").run({1: SCHEMA})
 
-    def create_user(self, email: str, password: str, role: str, name: str) -> sqlite3.Row:
+    def create_user(self, email: str, password: str, role: str, name: str) -> Any:
         email = email.strip().lower()
         name = name.strip()
         if role not in ROLES:
@@ -73,19 +71,20 @@ class AccountStore:
                     (email, _hash(password, salt), salt.hex(), role, name, int(time.time())),
                 )
                 self._db.commit()
-            except sqlite3.IntegrityError as exc:
+            except integrity_error_types() as exc:
+                self._db.rollback()
                 raise ValueError("That email is already registered.") from exc
         return self.user(cur.lastrowid)  # type: ignore[return-value]
 
-    def user(self, user_id: int) -> sqlite3.Row | None:
+    def user(self, user_id: int) -> Any | None:
         return self._db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
 
-    def by_email(self, email: str) -> sqlite3.Row | None:
+    def by_email(self, email: str) -> Any | None:
         return self._db.execute(
             "SELECT * FROM users WHERE email=?", (email.strip().lower(),)
         ).fetchone()
 
-    def authenticate(self, email: str, password: str) -> sqlite3.Row | None:
+    def authenticate(self, email: str, password: str) -> Any | None:
         row = self.by_email(email)
         if row is None:
             return None
@@ -104,7 +103,7 @@ class AccountStore:
             self._db.commit()
         return token
 
-    def session_user(self, token: str | None) -> sqlite3.Row | None:
+    def session_user(self, token: str | None) -> Any | None:
         if not token:
             return None
         row = self._db.execute(

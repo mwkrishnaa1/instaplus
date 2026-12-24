@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -18,6 +20,10 @@ from tests.test_instagram_login import graph_handler
 
 class OAuthFlowTest(unittest.TestCase):
     def setUp(self) -> None:
+        self._key_patch = patch.dict(os.environ, {
+            "META_TOKEN_ENCRYPTION_KEY": "oauth-flow-test-key-not-a-secret",
+        })
+        self._key_patch.start()
         self.tmp = tempfile.TemporaryDirectory()
         self.store = TokenStore(Path(self.tmp.name) / "tokens.db")
         self.provider = InstagramLoginProvider(
@@ -55,6 +61,7 @@ class OAuthFlowTest(unittest.TestCase):
         main.cache = self._old_cache
         main.store = self._old_lookups
         self.tmp.cleanup()
+        self._key_patch.stop()
 
     def test_start_redirects_to_instagram_login(self) -> None:
         response = self.client.get("/oauth/instagram/start", follow_redirects=False)

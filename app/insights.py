@@ -13,8 +13,17 @@ MISSING_REACH = (
 )
 
 
-def _engagement(item: dict[str, Any]) -> int:
-    return int(item.get("likes") or 0) + int(item.get("comments") or 0)
+def _metric_observed(item: dict[str, Any], name: str) -> bool:
+    status = item.get(f"{name}_status")
+    if status is not None:
+        return status == "observed"
+    return item.get(name) is not None
+
+
+def _engagement(item: dict[str, Any]) -> int | None:
+    if not (_metric_observed(item, "likes") and _metric_observed(item, "comments")):
+        return None
+    return int(item["likes"]) + int(item["comments"])
 
 
 def audience_report(evidence: Any, owner_type: str, owner_id: int) -> dict[str, Any]:
@@ -45,19 +54,48 @@ def content_report(evidence: Any, owner_type: str, owner_id: int,
         item["reach"] = evidence.media_metric(owner_type, owner_id, str(item["media_id"]))
         item["impressions"] = evidence.media_metric(owner_type, owner_id,
                                                     str(item["media_id"]), "impressions")
-    ranked = sorted(media, key=_engagement, reverse=True)
+        item["engagement"] = _engagement(item)
+    ranked = sorted(
+        (item for item in media if item["engagement"] is not None),
+        key=lambda item: item["engagement"],
+        reverse=True,
+    )
     by_type: dict[str, dict[str, Any]] = {}
     for item in media:
         kind = item.get("media_type") or "UNKNOWN"
-        bucket = by_type.setdefault(kind, {"count": 0, "likes": 0, "comments": 0})
+        bucket = by_type.setdefault(
+            kind,
+            {"count": 0, "metric_count": 0, "likes": 0, "comments": 0,
+             "_engagement_total": 0},
+        )
         bucket["count"] += 1
-        bucket["likes"] += int(item.get("likes") or 0)
-        bucket["comments"] += int(item.get("comments") or 0)
+        if _metric_observed(item, "likes"):
+            bucket["likes"] += int(item["likes"])
+        if _metric_observed(item, "comments"):
+            bucket["comments"] += int(item["comments"])
+        if item["engagement"] is not None:
+            bucket["metric_count"] += 1
+            bucket["_engagement_total"] += item["engagement"]
     for bucket in by_type.values():
-        bucket["avg_engagement"] = round(
-            (bucket["likes"] + bucket["comments"]) / bucket["count"], 1)
+        bucket["avg_engagement"] = (
+            round(bucket["_engagement_total"] / bucket["metric_count"], 1)
+            if bucket["metric_count"] else None
+        )
+        del bucket["_engagement_total"]
 
-    ordered = sorted(media, key=lambda m: int(m.get("posted_at") or 0), reverse=True)
+    ordered = sorted(
+        (
+            item for item in media
+            if item["engagement"] is not None
+            and (
+                item.get("posted_at_status") == "observed"
+                if item.get("posted_at_status") is not None
+                else item.get("posted_at") is not None
+            )
+        ),
+        key=lambda item: int(item["posted_at"]),
+        reverse=True,
+    )
     trend = None
     if len(ordered) >= 6:
         recent = sum(_engagement(m) for m in ordered[:3]) / 3
@@ -70,6 +108,8 @@ def content_report(evidence: Any, owner_type: str, owner_id: int,
         "available": True,
         "note": "" if has_reach else MISSING_REACH,
         "reach_available": has_reach,
+        "engagement_available": bool(ranked),
+        "unknown_engagement_count": len(media) - len(ranked),
         "best": ranked[:3],
         "weakest": ranked[-3:] if len(ranked) > 3 else [],
         "by_type": by_type,
@@ -83,8 +123,11 @@ def recommendations(evidence: Any, owner_type: str, owner_id: int) -> list[dict[
     report = content_report(evidence, owner_type, owner_id)
     if report["available"]:
         by_type = report["by_type"]
-        if len(by_type) > 1:
-            best_type = max(by_type.items(), key=lambda kv: kv[1]["avg_engagement"])
+        comparable = [
+            item for item in by_type.items() if item[1]["avg_engagement"] is not None
+        ]
+        if len(comparable) > 1:
+            best_type = max(comparable, key=lambda kv: kv[1]["avg_engagement"])
             out.append({
                 "advice": f"{best_type[0]} content averages "
                           f"{best_type[1]['avg_engagement']} likes and comments per post, "

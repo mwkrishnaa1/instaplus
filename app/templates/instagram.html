@@ -17,6 +17,8 @@
   <section class="panel">
     <div class="panel-head"><h2>Connection status</h2>
       {% if account and account.status == 'CONNECTED' %}<span class="badge badge-green">Connected</span>
+      {% elif account and account.status == 'REVOKED' %}<span class="badge badge-rose">Permission revoked</span>
+      {% elif token_status and token_status.expired %}<span class="badge badge-rose">Token expired</span>
       {% elif account %}<span class="badge badge-rose">{{ account.status|title }}</span>
       {% else %}<span class="badge badge-amber">Not connected</span>{% endif %}
     </div>
@@ -42,10 +44,67 @@
     {% elif account %}
     <div class="empty" style="padding:26px 10px">
       <span class="empty-icon">{{ icon('alert', 22) }}</span>
+      {% if account.status == 'REVOKED' %}
+      <h3>Instagram permissions were revoked</h3>
+      <p>Reconnect the account and approve the required permissions. Imported snapshots are retained until you disconnect.</p>
+      {% elif token_status and token_status.expired %}
+      <h3>The Instagram token expired</h3>
+      <p>Reconnect to issue a fresh token. Existing snapshots remain available.</p>
+      {% else %}
       <h3>This account is disconnected</h3>
       <p>Reconnect to resume syncing. Existing stored snapshots are kept.</p>
+      {% endif %}
       <a class="btn btn-primary btn-sm" href="/app/instagram/connect">Reconnect Instagram</a>
     </div>
+
+    {% if account and account.status == 'CONNECTED' %}
+    <section class="panel mt-3">
+      <div class="panel-head">
+        <h2>Recent posts and Reels</h2>
+        <p>Imported media and available engagement counts</p>
+      </div>
+      {% if media %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Media</th><th>Type</th><th>Likes</th><th>Comments</th><th>Published</th></tr></thead>
+          <tbody>
+          {% for item in media %}
+          <tr>
+            <td>{% if item.permalink %}<a href="{{ item.permalink }}" target="_blank" rel="noopener">{{ item.media_id }}</a>{% else %}{{ item.media_id }}{% endif %}</td>
+            <td>{{ item.media_type or 'Unavailable' }}</td>
+            <td class="num">{{ item.likes if item.likes is not none else 'Unavailable' }}</td>
+            <td class="num">{{ item.comments if item.comments is not none else 'Unavailable' }}</td>
+            <td class="muted">{{ item.posted_at|datetimeformat }}</td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}{{ empty('No media imported yet', 'Run Sync now to import available posts and Reels.', 'image') }}{% endif %}
+    </section>
+
+    <section class="panel mt-3">
+      <div class="panel-head"><h2>Sync history</h2><p>Most recent import attempts</p></div>
+      {% if sync_history %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Status</th><th>Started</th><th>Media</th><th>Metrics</th><th>Message</th></tr></thead>
+          <tbody>
+          {% for sync in sync_history %}
+          <tr>
+            <td>{% if sync.status == 'OK' %}<span class="badge badge-green">Completed</span>{% elif sync.status == 'RUNNING' %}<span class="badge badge-amber">Syncing</span>{% else %}<span class="badge badge-rose">Failed</span>{% endif %}</td>
+            <td class="muted">{{ sync.started_at|datetimeformat }}</td>
+            <td class="num">{{ sync.media_count }}</td>
+            <td class="num">{{ sync.metric_count }}</td>
+            <td class="muted">{{ sync.message or 'No details available' }}</td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}{{ empty('No sync history', 'The first sync result will appear here.', 'refresh') }}{% endif %}
+    </section>
+    {% endif %}
     {% elif not profile_ready %}
     <div class="empty" style="padding:26px 10px">
       <span class="empty-icon">{{ icon('user', 22) }}</span>

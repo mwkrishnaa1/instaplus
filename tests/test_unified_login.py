@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -12,6 +14,7 @@ from app.providers.errors import (
     AccountNotAssigned,
     AuthFailure,
     ProviderNotConfigured,
+    UpstreamFailure,
 )
 from app.providers.unified_login import UnifiedLoginProvider
 from app.tokens import TokenStore
@@ -64,12 +67,17 @@ def handler(request: httpx.Request) -> httpx.Response:
 
 class UnifiedProviderTest(unittest.TestCase):
     def setUp(self) -> None:
+        self._key_patch = patch.dict(os.environ, {
+            "META_TOKEN_ENCRYPTION_KEY": "unified-login-test-key-not-a-secret",
+        })
+        self._key_patch.start()
         self.tmp = tempfile.TemporaryDirectory()
         self.store = TokenStore(Path(self.tmp.name) / "tokens.db")
 
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+        self._key_patch.stop()
 
     def make(self, token: str = "env-token", transport_handler=handler) -> UnifiedLoginProvider:
         return UnifiedLoginProvider(
@@ -131,6 +139,23 @@ class UnifiedProviderTest(unittest.TestCase):
 
         with self.assertRaises(AuthFailure):
             asyncio.run(self.make(transport_handler=invalid).fetch("studio.acme"))
+
+    def test_http_exception_does_not_leak_request_secrets(self) -> None:
+        secret_marker = "authorization-code=secret-code&access_token=secret-token"
+
+        def transport(request: httpx.Request):
+            raise httpx.ConnectError(
+                secret_marker,
+                request=request,
+            )
+
+        provider = self.make(transport_handler=transport)
+        with self.assertRaises(UpstreamFailure) as ctx:
+            asyncio.run(provider.assigned_accounts("stored-access-token"))
+        rendered = str(ctx.exception)
+        self.assertNotIn("secret-code", rendered)
+        self.assertNotIn("secret-token", rendered)
+        self.assertEqual(rendered, "Unable to retrieve profile.")
 
 
 if __name__ == "__main__":

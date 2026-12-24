@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .db import connect, ensure_column
+from .db import Migrations, connect, ensure_column, is_postgres
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS metric_snapshots (
@@ -46,15 +46,61 @@ TRUST = {"API_VERIFIED": 3, "RESEARCHER_VERIFIED": 3, "CREATOR_REPORTED": 2,
          "BRAND_REPORTED": 2, "ESTIMATED": 1, "UNKNOWN": 0}
 
 
+def _upgrade_media_metric_availability(conn: Any) -> None:
+    if is_postgres():
+        for column in ("posted_at", "likes", "comments"):
+            conn.execute(f"ALTER TABLE media_items ALTER COLUMN {column} DROP NOT NULL")
+        for column in ("posted_at_status", "likes_status", "comments_status"):
+            conn.execute(
+                f"ALTER TABLE media_items ADD COLUMN {column} TEXT"
+                " NOT NULL DEFAULT 'legacy_unknown'"
+            )
+        conn.execute(
+            "ALTER TABLE media_items ADD COLUMN source_label TEXT"
+            " NOT NULL DEFAULT 'LEGACY_UNKNOWN'"
+        )
+        return
+
+    conn.execute(
+        "CREATE TABLE media_items_v2 ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "owner_type TEXT NOT NULL, owner_id INTEGER NOT NULL, media_id TEXT NOT NULL,"
+        "caption TEXT NOT NULL DEFAULT '', media_type TEXT NOT NULL DEFAULT '',"
+        "permalink TEXT NOT NULL DEFAULT '', posted_at INTEGER, likes INTEGER, comments INTEGER,"
+        "captured_on INTEGER NOT NULL,"
+        "posted_at_status TEXT NOT NULL DEFAULT 'legacy_unknown',"
+        "likes_status TEXT NOT NULL DEFAULT 'legacy_unknown',"
+        "comments_status TEXT NOT NULL DEFAULT 'legacy_unknown',"
+        "source_label TEXT NOT NULL DEFAULT 'LEGACY_UNKNOWN',"
+        "UNIQUE(owner_type, owner_id, media_id))"
+    )
+    conn.execute(
+        "INSERT INTO media_items_v2(id, owner_type, owner_id, media_id, caption, media_type,"
+        " permalink, posted_at, likes, comments, captured_on)"
+        " SELECT id, owner_type, owner_id, media_id, caption, media_type, permalink,"
+        " posted_at, likes, comments, captured_on FROM media_items"
+    )
+    conn.execute("DROP TABLE media_items")
+    conn.execute("ALTER TABLE media_items_v2 RENAME TO media_items")
+
+
+def _upgrade_metric_provenance(conn: Any) -> None:
+    ensure_column(conn, "metric_snapshots", "ref", "TEXT NOT NULL DEFAULT ''", commit=False)
+    ensure_column(
+        conn, "metric_snapshots", "verification",
+        "TEXT NOT NULL DEFAULT 'unverified'", commit=False,
+    )
+
+
 class EvidenceStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
-        ensure_column(self._db, "metric_snapshots", "ref", "TEXT NOT NULL DEFAULT ''")
-        ensure_column(self._db, "metric_snapshots", "verification",
-                      "TEXT NOT NULL DEFAULT 'unverified'")
+        Migrations(self._db, "evidence").run({
+            1: SCHEMA,
+            2: ("media_metric_availability_v2", _upgrade_media_metric_availability),
+            3: ("metric_source_provenance_v3", _upgrade_metric_provenance),
+        })
 
     def record(self, owner_type: str, owner_id: int, metric: str, value: float,
                source_label: str, captured_on: int | None = None, ref: str = "") -> None:
@@ -90,25 +136,45 @@ class EvidenceStore:
         return groups
 
     def record_media(self, owner_type: str, owner_id: int, item: dict[str, Any],
-                     captured_on: int | None = None) -> None:
+                     captured_on: int | None = None,
+                     source_label: str = "API_VERIFIED") -> None:
         stamp = captured_on or int(time.time())
-        posted = item.get("timestamp", "")
+        posted = item.get("timestamp")
         try:
             from datetime import datetime
-            posted_at = int(datetime.fromisoformat(posted.replace("Z", "+00:00")).timestamp())
-        except Exception:
-            posted_at = stamp
+            if not isinstance(posted, str) or not posted:
+                raise ValueError("timestamp is missing")
+            posted_at = int(datetime.fromisoformat(posted).timestamp())
+            posted_status = "observed"
+        except (TypeError, ValueError, OverflowError):
+            posted_at = None
+            posted_status = "missing" if not posted else "invalid"
+
+        def metric(name: str) -> tuple[int, str]:
+            value = item.get(name)
+            if value is None:
+                return 0, "missing"
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return 0, "invalid"
+            return value, "observed"
+
+        likes, likes_status = metric("like_count")
+        comments, comments_status = metric("comments_count")
         self._db.execute(
             "INSERT INTO media_items(owner_type, owner_id, media_id, caption, media_type,"
-            " permalink, posted_at, likes, comments, captured_on)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)"
+            " permalink, posted_at, likes, comments, captured_on, posted_at_status,"
+            " likes_status, comments_status, source_label)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(owner_type, owner_id, media_id) DO UPDATE SET"
-            " caption=excluded.caption, likes=excluded.likes, comments=excluded.comments,"
+            " caption=excluded.caption, posted_at=excluded.posted_at,"
+            " posted_at_status=excluded.posted_at_status, likes=excluded.likes,"
+            " likes_status=excluded.likes_status, comments=excluded.comments,"
+            " comments_status=excluded.comments_status, source_label=excluded.source_label,"
             " captured_on=excluded.captured_on",
             (owner_type, owner_id, str(item.get("id", "")), (item.get("caption") or "")[:500],
              item.get("media_product_type") or item.get("media_type") or "",
-             item.get("permalink", ""), posted_at, int(item.get("like_count") or 0),
-             int(item.get("comments_count") or 0), stamp),
+             item.get("permalink", ""), posted_at, likes, comments, stamp, posted_status,
+             likes_status, comments_status, source_label),
         )
         self._db.commit()
 
@@ -160,9 +226,22 @@ class EvidenceStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def delete_owner(self, owner_type: str, owner_id: int) -> None:
+        """Delete imported Instagram evidence when a social connection is removed."""
+        self._db.execute(
+            "DELETE FROM metric_snapshots WHERE owner_type=? AND owner_id=?",
+            (owner_type, owner_id),
+        )
+        self._db.execute(
+            "DELETE FROM media_items WHERE owner_type=? AND owner_id=?",
+            (owner_type, owner_id),
+        )
+        self._db.commit()
+
     def best_media(self, owner_type: str, owner_id: int, limit: int = 5) -> list[dict[str, Any]]:
         rows = self._db.execute(
             "SELECT * FROM media_items WHERE owner_type=? AND owner_id=?"
+            " AND likes_status='observed' AND comments_status='observed'"
             " ORDER BY (likes + comments) DESC LIMIT ?", (owner_type, owner_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]

@@ -129,8 +129,8 @@ class InstagramLoginProvider:
                 response = await client.request(
                     method, url, params=params, data=data, headers=headers
                 )
-        except httpx.HTTPError as exc:
-            raise UpstreamFailure(str(exc)) from exc
+        except httpx.HTTPError:
+            raise UpstreamFailure("transport request failed") from None
 
         try:
             payload: Any = response.json()

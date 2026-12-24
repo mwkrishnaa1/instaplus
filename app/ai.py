@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import json
 import os
 import time
 from typing import Any
-
-
 
 CREATOR_SYSTEM = (
     "You are the InstaStoryGo creator assistant, speaking to one creator about their own account. "

@@ -130,8 +130,8 @@ class UnifiedLoginProvider:
                     params=params,
                     headers=headers,
                 )
-        except httpx.HTTPError as exc:
-            raise UpstreamFailure(str(exc)) from exc
+        except httpx.HTTPError:
+            raise UpstreamFailure("transport request failed") from None
 
         try:
             payload: Any = response.json()

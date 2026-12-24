@@ -1,13 +1,29 @@
 from __future__ import annotations
 
 import logging
-import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from .db import Migrations, connect, is_postgres
+
 log = logging.getLogger("insta-stories-viewer.store")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS lookups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requested_username TEXT NOT NULL,
+    returned_username TEXT,
+    source TEXT NOT NULL,
+    retrieved_at INTEGER NOT NULL,
+    verification_status TEXT,
+    profile_url TEXT,
+    status TEXT NOT NULL,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lookups_requested ON lookups(requested_username);
+"""
 
 
 class LookupStore:
@@ -15,28 +31,12 @@ class LookupStore:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(self.path, check_same_thread=False)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA busy_timeout=5000")
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS lookups ("
-            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            " requested_username TEXT NOT NULL,"
-            " returned_username TEXT,"
-            " source TEXT NOT NULL,"
-            " retrieved_at INTEGER NOT NULL,"
-            " verification_status TEXT,"
-            " profile_url TEXT,"
-            " status TEXT NOT NULL,"
-            " error TEXT)"
-        )
-        self._db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_lookups_requested"
-            " ON lookups(requested_username)"
-        )
-        self._db.commit()
+        self._db = connect(self.path)
+        if not is_postgres():
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA busy_timeout=5000")
+        Migrations(self._db, "lookups").run({1: SCHEMA})
 
     def record(
         self,
@@ -69,8 +69,8 @@ class LookupStore:
                     ),
                 )
                 self._db.commit()
-        except sqlite3.Error as exc:
-            log.warning("failed to record lookup for %s: %s", requested, exc)
+        except Exception as exc:  # noqa: BLE001 - lookup audit is best-effort
+            log.warning("failed to record lookup for %s (%s)", requested, type(exc).__name__)
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._db.execute(
@@ -89,13 +89,16 @@ class LookupStore:
             "status",
             "error",
         )
-        return [dict(zip(keys, row)) for row in rows]
+        return [
+            dict(row) if hasattr(row, "keys") else dict(zip(keys, row))
+            for row in rows
+        ]
 
     def delete_for_username(self, username: str) -> int:
         with self._lock:
             cursor = self._db.execute(
-                "DELETE FROM lookups WHERE requested_username = ? COLLATE NOCASE "
-                "OR returned_username = ? COLLATE NOCASE",
+                "DELETE FROM lookups WHERE LOWER(requested_username)=LOWER(?) "
+                "OR LOWER(returned_username)=LOWER(?)",
                 (username, username),
             )
             self._db.commit()

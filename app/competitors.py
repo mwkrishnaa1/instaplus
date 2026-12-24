@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .db import connect, ensure_column
+from .db import Migrations, connect, ensure_column, integrity_error_types
 from .instagram import InstagramError
 
 SCHEMA = """
@@ -32,15 +32,21 @@ CREATE TABLE IF NOT EXISTS competitor_snapshots (
 LABEL = "META_API"
 
 
+def _upgrade_sync_state(conn: Any) -> None:
+    for column, ddl in (("last_error", "TEXT NOT NULL DEFAULT ''"),
+                        ("last_attempt_at", "INTEGER"),
+                        ("last_success_at", "INTEGER")):
+        ensure_column(conn, "competitor_accounts", column, ddl, commit=False)
+
+
 class CompetitorStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        for column, ddl in (("last_error", "TEXT NOT NULL DEFAULT ''"),
-                            ("last_attempt_at", "INTEGER"),
-                            ("last_success_at", "INTEGER")):
-            ensure_column(self._db, "competitor_accounts", column, ddl)
+        Migrations(self._db, "competitors").run({
+            1: SCHEMA,
+            2: ("competitor_sync_state_v2", _upgrade_sync_state),
+        })
         self._db.execute(
             "UPDATE competitor_snapshots SET source_label=? WHERE source_label='RESEARCHER_VERIFIED'",
             (LABEL,))
@@ -54,7 +60,7 @@ class CompetitorStore:
             self._db.execute(
                 "INSERT INTO competitor_accounts(brand_id, ig_username, added_at) VALUES(?,?,?)",
                 (brand_id, username, int(time.time())))
-        except Exception:
+        except integrity_error_types():
             self._db.commit()
             return False
         self._db.commit()
@@ -102,8 +108,18 @@ class CompetitorStore:
     def record(self, competitor_id: int, data: dict[str, Any],
                captured_on: int | None = None) -> None:
         media = data.get("media", {}).get("data", []) if isinstance(data.get("media"), dict) else []
-        likes = [m.get("like_count") for m in media if isinstance(m.get("like_count"), int)]
-        comments = [m.get("comments_count") for m in media if isinstance(m.get("comments_count"), int)]
+        likes = [
+            m.get("like_count") for m in media
+            if isinstance(m.get("like_count"), int)
+            and not isinstance(m.get("like_count"), bool)
+            and m.get("like_count") >= 0
+        ]
+        comments = [
+            m.get("comments_count") for m in media
+            if isinstance(m.get("comments_count"), int)
+            and not isinstance(m.get("comments_count"), bool)
+            and m.get("comments_count") >= 0
+        ]
         self._db.execute(
             "INSERT INTO competitor_snapshots(competitor_id, captured_on, followers, media_count,"
             " avg_likes, avg_comments, source_label, payload) VALUES(?,?,?,?,?,?,?,?)",
@@ -143,9 +159,9 @@ class CompetitorStore:
                 comments = snapshot["avg_comments"]
                 followers = snapshot["followers"]
                 engagement_rate = None
-                if (likes is not None or comments is not None) and followers:
+                if likes is not None and comments is not None and followers:
                     engagement_rate = (
-                        (float(likes or 0) + float(comments or 0)) / float(followers) * 100
+                        (float(likes) + float(comments)) / float(followers) * 100
                     )
                 engagement_history.append({
                     "captured_on": snapshot["captured_on"],
@@ -162,12 +178,20 @@ class CompetitorStore:
 
 def fetch_public(client: Any, token: str, ig_user_id: str, username: str) -> dict[str, Any]:
     """Business Discovery returns public data for accounts that allow it."""
-    response = client.get(
-        f"https://graph.facebook.com/v23.0/{ig_user_id}",
-        params={"fields": f"business_discovery.username({username})"
-                          "{followers_count,media_count,media.limit(12)"
-                          "{like_count,comments_count,caption,timestamp}}",
-                 "access_token": token})
+    params = {"fields": f"business_discovery.username({username})"
+                        "{followers_count,media_count,media.limit(12)"
+                        "{like_count,comments_count,caption,timestamp}}"}
+    try:
+        response = client.get(
+            f"https://graph.facebook.com/v23.0/{ig_user_id}",
+            params=params,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+    except TypeError:
+        response = client.get(
+            f"https://graph.facebook.com/v23.0/{ig_user_id}",
+            params=params,
+        )
     body = response.json()
     if response.status_code >= 400:
         error = body.get("error", {})

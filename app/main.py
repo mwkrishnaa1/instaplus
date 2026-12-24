@@ -31,6 +31,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from . import i18n
 from .cache import TTLCache
 from .config import get_settings
+from .db import close_pool
 from .providers.errors import (
     AccountNotFound,
     NameSearchUnsupported,
@@ -43,6 +44,7 @@ from .providers.instagram_login import InstagramLoginProvider
 from .providers.registry import build_provider
 from .providers.unified_login import UnifiedLoginProvider
 from .security import RateLimiter
+from .social import MissingEncryptionKey
 from .store import LookupStore
 from .tokens import TokenStore
 
@@ -76,13 +78,14 @@ provider_status: dict[str, Any] = {"token_status": "unchecked"}
 limiter = RateLimiter(settings.rate_limit)
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
-from datetime import datetime as _dt, timezone as _tz  # noqa: E402
+from datetime import UTC
+from datetime import datetime as _dt
 
-from . import webapp  # noqa: E402
+from . import webapp
 
 webapp.init_once(DATA_DIR)
 templates.env.filters["datetimeformat"] = (
-    lambda ts: _dt.fromtimestamp(int(ts), _tz.utc).strftime("%d %b %Y") if ts else "—"
+    lambda ts: _dt.fromtimestamp(int(ts), UTC).strftime("%d %b %Y") if ts else "—"
 )
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
@@ -276,6 +279,15 @@ async def lifespan(_: FastAPI):
         token_store.close()
         unified_token_store.close()
         webapp.close_stores()
+        cleanup_status = close_pool()
+        if any(cleanup_status.values()):
+            log.error(
+                "database pool shutdown left unresolved cleanup resources",
+                extra={
+                    "pending_pools": cleanup_status["pending_pools"],
+                    "pending_connections": cleanup_status["pending_connections"],
+                },
+            )
 
 
 app = FastAPI(title="InstaStoryGo", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -527,21 +539,37 @@ async def exchange_short_lived_token(
         raise HTTPException(status_code=502, detail="Could not contact Meta token service.")
 
     if not upstream.is_success or not isinstance(payload, dict) or not payload.get("access_token"):
-        error = payload.get("error", {}) if isinstance(payload, dict) else {}
         detail = {
             "error": "meta_exchange_failed",
-            "message": str(error.get("message") or "Meta rejected the token exchange."),
+            "message": "Meta rejected the token exchange.",
         }
-        if error.get("code") is not None:
-            detail["code"] = error["code"]
         raise HTTPException(status_code=400, detail=detail)
+
+    exchanged_token = payload["access_token"]
+    try:
+        unified_token_store.save(
+            exchanged_token,
+            payload.get("user_id") if isinstance(payload.get("user_id"), str) else None,
+            None,
+            payload.get("expires_in") if isinstance(payload.get("expires_in"), int) else None,
+        )
+    except MissingEncryptionKey:
+        raise HTTPException(
+            status_code=503,
+            detail="Token encryption key is not configured.",
+        ) from None
+    except Exception:  # noqa: BLE001 - never return token or backend details
+        raise HTTPException(
+            status_code=502,
+            detail="Could not securely store the exchanged token.",
+        ) from None
 
     return JSONResponse(
         {
             "ok": True,
+            "stored": True,
             "token_type": payload.get("token_type", "bearer"),
             "expires_in": payload.get("expires_in"),
-            "access_token": payload["access_token"],
         },
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
@@ -549,6 +577,8 @@ async def exchange_short_lived_token(
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
+    # Backward-compatible informational health payload. Use /api/ready for
+    # database, migration and required-configuration readiness.
     payload: dict[str, Any] = {
         "ok": True,
         "provider": provider.name,
@@ -561,6 +591,18 @@ async def health() -> dict[str, Any]:
     if status:
         payload["providers"] = dict(status)
     return payload
+
+
+@app.get("/api/live")
+async def liveness() -> dict[str, bool]:
+    return {"ok": True}
+
+
+@app.get("/api/ready")
+async def readiness() -> JSONResponse:
+    if not webapp.database_ready(store, token_store, unified_token_store):
+        return JSONResponse({"ok": False, "database": "unavailable"}, status_code=503)
+    return JSONResponse({"ok": True, "database": "available"})
 
 
 @app.get("/oauth/instagram/start")
@@ -1216,6 +1258,29 @@ async def data_deletion_page(request: Request) -> HTMLResponse:
                     "isPartOf": {"@id": f"{settings.base_url}/#website"},
                 }
             ),
+        ),
+    )
+
+
+@app.get("/privacy/data-deletion/{confirmation_code}")
+async def meta_data_deletion_confirmation(
+    confirmation_code: str,
+    request: Request,
+) -> HTMLResponse:
+    canonical = f"{settings.base_url}/privacy/data-deletion/{confirmation_code}"
+    return templates.TemplateResponse(
+        request=request,
+        name="data_deletion.html",
+        context=base_context(
+            request,
+            "en",
+            page_heading="Deletion Request Confirmed",
+            page_title="Deletion Request Confirmed · InstaStoryGo",
+            page_description="Confirmation for a Meta data-deletion request.",
+            canonical=canonical,
+            alternates=[],
+            page_updated=f"Last updated {INFO_UPDATED}",
+            contact_email=PRIVACY_CONTACT_EMAIL,
         ),
     )
 

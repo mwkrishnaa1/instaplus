@@ -261,6 +261,9 @@ timestamp, verification status, profile URL and status.
 | `DATABASE_URL` | empty | PostgreSQL URL; SQLite files are used when empty |
 | `TOKEN_ENCRYPTION_KEY` | empty | Fernet key for Instagram tokens; connect is refused without it |
 | `META_APP_ID` / `META_APP_SECRET` | empty | Instagram OAuth app for `/app/instagram` |
+| `META_REDIRECT_URI` | `/app/instagram/callback` | Exact registered workspace OAuth redirect |
+| `META_GRAPH_API_VERSION` | `v27.0` | Graph API version for workspace Instagram sync |
+| `META_TOKEN_ENCRYPTION_KEY` | empty | Fernet-compatible secret material used to encrypt stored Instagram tokens |
 | `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | empty / OpenAI / `gpt-4o-mini` | OpenAI-compatible provider for the agents |
 | `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` | empty | Payments; without them plan changes are refused |
 | `RAZORPAY_WEBHOOK_SECRET` | empty | Webhook signature verification |

@@ -96,6 +96,7 @@ class StoreTests(unittest.TestCase):
         self.market.add_payment(collab["id"], 6000, "advance", "PAID")
         with self.assertRaises(ValueError):
             self.market.add_payment(collab["id"], 5000, "balance", "PAID")
+        self.assertEqual(len(self.market.payments(collab["id"])), 1)
         self.market.add_payment(collab["id"], 4000, "balance", "PAID")
         summary = self.market.payment_state(collab["agreed_cents"],
                                             self.market.payments(collab["id"]))

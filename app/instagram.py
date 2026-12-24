@@ -4,6 +4,8 @@ import time
 from typing import Any
 from urllib.parse import urlencode
 
+import httpx
+
 GRAPH = "https://graph.instagram.com"
 AUTHORIZE = "https://www.instagram.com/oauth/authorize"
 TOKEN_URL = "https://api.instagram.com/oauth/access_token"
@@ -32,8 +34,13 @@ class InstagramError(RuntimeError):
 
     @property
     def reconnect_hint(self) -> str:
-        return ("The Instagram token was rejected. Reconnect the account to continue."
-                if self.auth_failed else str(self))
+        if self.auth_failed:
+            return "The Instagram token was rejected. Reconnect the account to continue."
+        if self.status == 429 or self.rate_limited:
+            return "Instagram is temporarily rate-limited. Try again later."
+        if self.status or self.code is not None:
+            return "Instagram could not complete the upstream request."
+        return "Instagram is temporarily unavailable. Try again later."
 
 
 def authorize_url(app_id: str, redirect_uri: str, state: str,
@@ -51,7 +58,7 @@ def authorize_url(app_id: str, redirect_uri: str, state: str,
 def _json(response: Any) -> Any:
     try:
         return response.json()
-    except Exception:  # pragma: no cover - defensive
+    except (AttributeError, TypeError, ValueError):  # pragma: no cover - defensive
         return {}
 
 
@@ -67,22 +74,29 @@ def _error_code(body: Any) -> int | None:
 
 
 def _request(client: Any, method: str, url: str, *, params: dict | None = None,
-             data: dict | None = None, attempts: int = 3) -> Any:
+             data: dict | None = None, headers: dict | None = None,
+             attempts: int = 3) -> Any:
     last_error: InstagramError | None = None
     for attempt in range(attempts):
         try:
             if method == "GET":
-                response = client.get(url, params=params)
+                try:
+                    response = client.get(url, params=params, headers=headers)
+                except TypeError:
+                    response = client.get(url, params=params)
             else:
-                response = client.post(url, data=data)
-        except Exception as exc:  # transport errors are retried
-            last_error = InstagramError(f"transport error: {exc}")
+                try:
+                    response = client.post(url, data=data, headers=headers)
+                except TypeError:
+                    response = client.post(url, data=data)
+        except (httpx.HTTPError, TimeoutError, OSError):
+            last_error = InstagramError("Instagram upstream transport failed")
             time.sleep(min(2 ** attempt, 4))
             continue
         body = _json(response)
         if response.status_code < 400:
             return body
-        error = InstagramError(f"{method} {url} failed", response.status_code, body,
+        error = InstagramError("Instagram upstream request failed", response.status_code, body,
                                _error_code(body))
         if response.status_code in RETRY_STATUSES and attempt < attempts - 1:
             last_error = error
@@ -110,8 +124,7 @@ def long_lived_token(client: Any, app_secret: str, token: str) -> dict[str, Any]
     body = _request(client, "GET", f"{GRAPH}/access_token", params={
         "grant_type": "ig_exchange_token",
         "client_secret": app_secret,
-        "access_token": token,
-    })
+    }, headers={"Authorization": f"Bearer {token}"})
     if "access_token" not in body:
         raise InstagramError("long-lived exchange failed", 200, body)
     return body
@@ -121,36 +134,46 @@ def refresh_token(client: Any, token: str) -> dict[str, Any]:
     """Refresh a long-lived token (valid for tokens older than 24 hours)."""
     body = _request(client, "GET", f"{GRAPH}/refresh_access_token", params={
         "grant_type": "ig_refresh_token",
-        "access_token": token,
-    })
+    }, headers={"Authorization": f"Bearer {token}"})
     if "access_token" not in body:
         raise InstagramError("refresh failed", 200, body)
     return body
 
 
 def api_get(client: Any, path: str, token: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    query = {"access_token": token, **(params or {})}
-    return _request(client, "GET", f"{GRAPH}/{path.lstrip('/')}", params=query)
+    return _request(
+        client,
+        "GET",
+        f"{GRAPH}/{path.lstrip('/')}",
+        params=params,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
 
 
 def fetch_profile(client: Any, token: str) -> dict[str, Any]:
     return api_get(client, "me", token,
                    {"fields": "user_id,username,name,account_type,followers_count,"
-                              "follows_count,media_count,profile_picture_url"})
+                              "follows_count,media_count,profile_picture_url,biography,website"})
 
 
 def fetch_media(client: Any, token: str, limit: int = 25,
                 max_pages: int = MAX_PAGES) -> list[dict[str, Any]]:
     body = api_get(client, "me/media", token, {
-        "fields": "id,caption,media_type,media_product_type,permalink,timestamp,"
-                  "like_count,comments_count",
+        "fields": "id,caption,media_type,media_product_type,media_url,thumbnail_url,"
+                  "permalink,timestamp,like_count,comments_count,"
+                  "children{id,media_type,media_url,thumbnail_url}",
         "limit": limit,
     })
     items = list(body.get("data", []))
     pages = 1
     next_url = (body.get("paging") or {}).get("next")
     while next_url and pages < max_pages:
-        page = _request(client, "GET", next_url)
+        page = _request(
+            client,
+            "GET",
+            next_url,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
         items.extend(page.get("data", []))
         next_url = (page.get("paging") or {}).get("next")
         pages += 1

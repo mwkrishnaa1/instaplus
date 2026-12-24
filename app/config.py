@@ -72,6 +72,8 @@ class Settings:
     oauth_setup_key: str
     meta_app_id: str
     meta_app_secret: str
+    meta_redirect_uri: str
+    meta_token_encryption_key: str
     meta_graph_version: str
     third_party_url: str
     third_party_key: str
@@ -149,7 +151,15 @@ def get_settings() -> Settings:
         oauth_setup_key=os.getenv("OAUTH_SETUP_KEY", "").strip(),
         meta_app_id=os.getenv("META_APP_ID", "").strip(),
         meta_app_secret=os.getenv("META_APP_SECRET", "").strip(),
-        meta_graph_version=os.getenv("META_GRAPH_VERSION", "v27.0").strip(),
+        meta_redirect_uri=os.getenv("META_REDIRECT_URI", "").strip(),
+        meta_token_encryption_key=os.getenv(
+            "META_TOKEN_ENCRYPTION_KEY",
+            os.getenv("TOKEN_ENCRYPTION_KEY", ""),
+        ).strip(),
+        meta_graph_version=(
+            os.getenv("META_GRAPH_API_VERSION", "")
+            or os.getenv("META_GRAPH_VERSION", "v27.0")
+        ).strip(),
         third_party_url=os.getenv("THIRD_PARTY_API_URL", "").strip(),
         third_party_key=os.getenv("THIRD_PARTY_API_KEY", "").strip(),
         third_party_name_search=os.getenv("THIRD_PARTY_NAME_SEARCH", "").lower()

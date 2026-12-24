@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .db import connect
+from .db import Migrations, atomic, connect, integrity_error_types, is_postgres
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS creator_profiles (
@@ -128,7 +127,7 @@ PAYMENT_KINDS = ("advance", "balance", "refund")
 PAYMENT_STATES = ("PENDING", "ADVANCE_PAID", "PARTIALLY_PAID", "PAID", "CANCELLED", "REFUNDED")
 
 
-def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _row(row: Any | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
@@ -138,8 +137,10 @@ class MarketStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
+        schema = SCHEMA if is_postgres() else SCHEMA.replace(
+            " REFERENCES users(id) ON DELETE CASCADE", ""
+        )
+        Migrations(self._db, "market").run({1: schema})
 
     def creator_by_user(self, user_id: int) -> dict[str, Any] | None:
         return _row(self._db.execute(
@@ -291,7 +292,8 @@ class MarketStore:
                     "INSERT INTO applications(campaign_id, creator_id, message, created_at)"
                     " VALUES(?,?,?,?)", (campaign_id, creator_id, message.strip(), int(time.time())))
                 self._db.commit()
-            except sqlite3.IntegrityError as exc:
+            except integrity_error_types() as exc:
+                self._db.rollback()
                 raise ValueError("You already applied to this campaign.") from exc
         return self.application(cur.lastrowid)  # type: ignore[return-value]
 
@@ -313,18 +315,22 @@ class MarketStore:
     def decide_application(self, app_id: int, status: str, agreed_cents: int = 0) -> dict[str, Any]:
         if status not in ("ACCEPTED", "REJECTED"):
             raise ValueError("invalid decision")
-        app = self.application(app_id)
-        if app is None:
-            raise ValueError("application not found")
-        with self._lock:
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
+        with self._lock, atomic(self._db, immediate=True):
+            row = self._db.execute(
+                "SELECT * FROM applications WHERE id=?" + lock_clause, (app_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("application not found")
+            app = dict(row)
             self._db.execute("UPDATE applications SET status=? WHERE id=?", (status, app_id))
             if status == "ACCEPTED":
                 now = int(time.time())
                 self._db.execute(
-                    "INSERT OR IGNORE INTO collaborations(campaign_id, creator_id, agreed_cents,"
-                    " started_at, created_at) VALUES(?,?,?,?,?)",
+                    "INSERT INTO collaborations(campaign_id, creator_id, agreed_cents,"
+                    " started_at, created_at) VALUES(?,?,?,?,?)"
+                    " ON CONFLICT(campaign_id, creator_id) DO NOTHING",
                     (app["campaign_id"], app["creator_id"], agreed_cents, now, now))
-            self._db.commit()
         return self.application(app_id)  # type: ignore[return-value]
 
     def collaboration(self, collab_id: int) -> dict[str, Any] | None:
@@ -380,15 +386,18 @@ class MarketStore:
         amount_cents = int(amount_cents)
         if amount_cents <= 0:
             raise ValueError("invalid payment amount")
-        with self._lock:
+        with self._lock, atomic(self._db, immediate=True):
             if status in ("ADVANCE_PAID", "PAID", "PARTIALLY_PAID"):
+                lock_clause = " FOR UPDATE" if is_postgres() else ""
                 collab = self._db.execute(
-                    "SELECT agreed_cents FROM collaborations WHERE id=?", (collab_id,)).fetchone()
+                    "SELECT agreed_cents FROM collaborations WHERE id=?" + lock_clause,
+                    (collab_id,)).fetchone()
                 if collab is None:
                     raise ValueError("unknown collaboration")
                 paid = self._db.execute(
                     "SELECT COALESCE(SUM(amount_cents),0) FROM payments WHERE collaboration_id=?"
-                    " AND status IN ('ADVANCE_PAID','PAID','PARTIALLY_PAID')", (collab_id,)).fetchone()[0]
+                    " AND status IN ('ADVANCE_PAID','PAID','PARTIALLY_PAID')",
+                    (collab_id,)).fetchone()[0]
                 refunded = self._db.execute(
                     "SELECT COALESCE(SUM(amount_cents),0) FROM payments WHERE collaboration_id=?"
                     " AND status='REFUNDED'", (collab_id,)).fetchone()[0]
@@ -400,7 +409,6 @@ class MarketStore:
                 (collab_id, int(amount_cents), kind, status, proof_url.strip(),
                  note.strip(), paid_at or int(time.time()), int(time.time())),
             )
-            self._db.commit()
 
     def payments(self, collab_id: int) -> list[dict[str, Any]]:
         return [dict(r) for r in self._db.execute(
@@ -430,7 +438,7 @@ class MarketStore:
         paid = max(0, paid - refunded)
         if not rows or paid <= 0:
             state = "PENDING"
-        elif paid >= agreed_cents and agreed_cents > 0:
+        elif paid >= agreed_cents > 0:
             state = "PAID"
         elif any(r["kind"] == "advance" for r in rows) and paid < agreed_cents:
             state = "ADVANCE_PAID" if paid < agreed_cents / 2 else "PARTIALLY_PAID"

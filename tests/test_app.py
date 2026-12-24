@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import os
 import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
 
-from app import main
+from app import main, webapp
 from app.cache import TTLCache
 from app.main import app
 from app.providers.errors import AccountNotAssigned
 from app.providers.thirdparty import ThirdPartyProvider
+from app.social import MissingEncryptionKey
 from app.store import LookupStore
 from app.tokens import TokenStore
 from tests.graph_fixtures import default_handler, graph_error, make_provider
@@ -52,8 +58,21 @@ class AppTestCase(unittest.TestCase):
         cls._tmp.cleanup()
 
     def setUp(self) -> None:
+        self._old_meta_key = os.environ.get("META_TOKEN_ENCRYPTION_KEY")
+        self._old_token_key = os.environ.get("TOKEN_ENCRYPTION_KEY")
+        os.environ["META_TOKEN_ENCRYPTION_KEY"] = "app-test-key-not-a-secret"
         main.cache.clear()
         main.provider = make_provider(default_handler)
+
+    def tearDown(self) -> None:
+        if self._old_meta_key is None:
+            os.environ.pop("META_TOKEN_ENCRYPTION_KEY", None)
+        else:
+            os.environ["META_TOKEN_ENCRYPTION_KEY"] = self._old_meta_key
+        if self._old_token_key is None:
+            os.environ.pop("TOKEN_ENCRYPTION_KEY", None)
+        else:
+            os.environ["TOKEN_ENCRYPTION_KEY"] = self._old_token_key
 
     def test_health_reports_configured_provider(self) -> None:
         response = self.client.get("/api/health")
@@ -61,6 +80,283 @@ class AppTestCase(unittest.TestCase):
         payload = response.json()
         self.assertTrue(payload["configured"])
         self.assertEqual(payload["provider"], "instagram_business_discovery")
+
+    def test_liveness_and_readiness_are_separate(self) -> None:
+        live = self.client.get("/api/live")
+        self.assertEqual(live.status_code, 200)
+        self.assertTrue(live.json()["ok"])
+        ready = self.client.get("/api/ready")
+        self.assertEqual(ready.status_code, 200)
+        self.assertEqual(ready.json()["database"], "available")
+
+    def test_readiness_fails_when_encryption_key_is_missing(self) -> None:
+        live = self.client.get("/api/live")
+        self.assertEqual(live.status_code, 200)
+        with patch.dict(os.environ, {
+            "META_TOKEN_ENCRYPTION_KEY": "",
+            "TOKEN_ENCRYPTION_KEY": "",
+        }):
+            ready = self.client.get("/api/ready")
+        self.assertEqual(ready.status_code, 503)
+        self.assertEqual(ready.json()["database"], "unavailable")
+
+    def test_ready_rejects_tampered_sqlite_migration_ledger(self) -> None:
+        db = webapp.accounts._db
+        row = db.execute(
+            "SELECT checksum FROM db_migrations WHERE component='accounts' AND version=1"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        db.execute(
+            "UPDATE db_migrations SET checksum='tampered' "
+            "WHERE component='accounts' AND version=1"
+        )
+        db.commit()
+        try:
+            ready = self.client.get("/api/ready")
+            self.assertEqual(ready.status_code, 503)
+        finally:
+            db.execute(
+                "UPDATE db_migrations SET checksum=? "
+                "WHERE component='accounts' AND version=1",
+                (row["checksum"],),
+            )
+            db.commit()
+
+    def test_ready_rejects_missing_sqlite_migration_component(self) -> None:
+        db = webapp.accounts._db
+        row = db.execute(
+            "SELECT checksum FROM db_migrations WHERE component='accounts' AND version=1"
+        ).fetchone()
+        db.execute(
+            "DELETE FROM db_migrations WHERE component='accounts' AND version=1"
+        )
+        db.commit()
+        try:
+            ready = self.client.get("/api/ready")
+            self.assertEqual(ready.status_code, 503)
+        finally:
+            db.execute(
+                "INSERT INTO db_migrations(component, version, checksum, applied_at)"
+                " VALUES('accounts',1,?,0)",
+                (row["checksum"],),
+            )
+            db.commit()
+
+    def test_ready_rejects_extra_sqlite_migration_component(self) -> None:
+        db = webapp.accounts._db
+        db.execute(
+            "INSERT INTO db_migrations(component, version, checksum, applied_at)"
+            " VALUES('unexpected_component',1,'unexpected',0)"
+        )
+        db.commit()
+        try:
+            ready = self.client.get("/api/ready")
+            self.assertEqual(ready.status_code, 503)
+        finally:
+            db.execute(
+                "DELETE FROM db_migrations WHERE component='unexpected_component'"
+            )
+            db.commit()
+
+    def test_migration_ledger_requires_exact_versions_and_checksums(self) -> None:
+        catalog = {"accounts": {1: "CREATE TABLE accounts (id INTEGER)"}}
+        checksum = hashlib.sha256(b"CREATE TABLE accounts (id INTEGER)").hexdigest()
+        complete = [{"component": "accounts", "version": 1, "checksum": checksum}]
+        with patch("scripts.db_migrate.migration_catalog", return_value=catalog):
+            self.assertTrue(webapp._migration_ledger_matches(complete))
+            self.assertFalse(webapp._migration_ledger_matches([]))
+            self.assertFalse(webapp._migration_ledger_matches(
+                [{"component": "accounts", "version": 1, "checksum": "tampered"}]
+            ))
+            self.assertFalse(webapp._migration_ledger_matches(
+                complete + [{"component": "accounts", "version": 2, "checksum": checksum}]
+            ))
+            self.assertFalse(webapp._migration_ledger_matches(
+                complete + [{"component": "accounts", "version": 1, "checksum": checksum}]
+            ))
+            self.assertFalse(webapp._migration_ledger_matches(
+                [{"component": "unexpected", "version": 1, "checksum": checksum}]
+            ))
+
+    def test_admin_token_exchange_does_not_return_or_log_access_token(self) -> None:
+        secret_token = "short-lived-secret-marker"
+        exchanged_token = "exchanged-secret-marker"
+
+        class ExchangeResponse:
+            is_success = True
+
+            def json(self):
+                return {
+                    "access_token": exchanged_token,
+                    "token_type": "bearer",
+                    "expires_in": 3600,
+                    "user_id": "1789",
+                }
+
+        class ExchangeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def get(self, *args, **kwargs):
+                return ExchangeResponse()
+
+        fake_settings = SimpleNamespace(
+            oauth_setup_key="setup-test-key",
+            meta_app_id="test-app-id",
+            meta_app_secret="test-app-secret",
+            meta_graph_version="v23.0",
+            request_timeout=15,
+        )
+        fake_log = MagicMock()
+        with (
+            patch.object(main, "settings", fake_settings),
+            patch.object(main, "log", fake_log),
+            patch.object(main.httpx, "AsyncClient", ExchangeClient),
+            patch.object(main.unified_token_store, "save") as save,
+        ):
+            response = self.client.post(
+                "/api/admin/token-exchange",
+                headers={"X-Setup-Key": "setup-test-key"},
+                json={"access_token": secret_token},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertNotIn("access_token", payload)
+        self.assertNotIn(secret_token, json.dumps(payload))
+        self.assertNotIn(exchanged_token, json.dumps(payload))
+        save.assert_called_once()
+        for call in fake_log.method_calls:
+            rendered = repr(call.args) + repr(call.kwargs)
+            self.assertNotIn(secret_token, rendered)
+            self.assertNotIn(exchanged_token, rendered)
+
+    def test_admin_token_exchange_missing_key_never_returns_token(self) -> None:
+        exchanged_token = "exchanged-secret-marker"
+
+        class ExchangeResponse:
+            is_success = True
+
+            def json(self):
+                return {"access_token": exchanged_token, "expires_in": 3600}
+
+        class ExchangeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def get(self, *args, **kwargs):
+                return ExchangeResponse()
+
+        fake_settings = SimpleNamespace(
+            oauth_setup_key="setup-test-key",
+            meta_app_id="test-app-id",
+            meta_app_secret="test-app-secret",
+            meta_graph_version="v23.0",
+            request_timeout=15,
+        )
+        with (
+            patch.object(main, "settings", fake_settings),
+            patch.object(main.httpx, "AsyncClient", ExchangeClient),
+            patch.object(
+                main.unified_token_store,
+                "save",
+                side_effect=MissingEncryptionKey("key required"),
+            ),
+        ):
+            response = self.client.post(
+                "/api/admin/token-exchange",
+                headers={"X-Setup-Key": "setup-test-key"},
+                json={"access_token": "short-secret-marker"},
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("access_token", json.dumps(response.json()))
+        self.assertNotIn(exchanged_token, json.dumps(response.json()))
+
+    def test_lifespan_reports_unresolved_pool_cleanup(self) -> None:
+        fake_log = MagicMock()
+        status = {"pending_pools": 1, "pending_connections": 2}
+        async def run_lifespan():
+            async with main.lifespan(SimpleNamespace()):
+                return
+
+        with (
+            patch.object(main, "close_pool", return_value=status),
+            patch.object(main, "log", fake_log),
+            patch.object(main.cache, "close"),
+            patch.object(main.store, "close"),
+            patch.object(main.token_store, "close"),
+            patch.object(main.unified_token_store, "close"),
+            patch.object(main.webapp, "close_stores"),
+        ):
+            asyncio.run(run_lifespan())
+
+        fake_log.error.assert_called()
+        rendered = repr(fake_log.error.call_args)
+        self.assertNotIn("postgresql://", rendered)
+        self.assertNotIn("password", rendered)
+
+    def test_admin_token_exchange_never_returns_upstream_message(self) -> None:
+        upstream_message = "secret-account-marker authorization_code=private-code"
+
+        class ExchangeResponse:
+            is_success = False
+
+            def json(self):
+                return {
+                    "error": {
+                        "message": upstream_message,
+                        "code": 190,
+                    }
+                }
+
+        class ExchangeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def get(self, *args, **kwargs):
+                return ExchangeResponse()
+
+        fake_settings = SimpleNamespace(
+            oauth_setup_key="setup-test-key",
+            meta_app_id="test-app-id",
+            meta_app_secret="test-app-secret",
+            meta_graph_version="v23.0",
+            request_timeout=15,
+        )
+        with (
+            patch.object(main, "settings", fake_settings),
+            patch.object(main.httpx, "AsyncClient", ExchangeClient),
+        ):
+            response = self.client.post(
+                "/api/admin/token-exchange",
+                headers={"X-Setup-Key": "setup-test-key"},
+                json={"access_token": "short-secret-marker"},
+            )
+
+        rendered = json.dumps(response.json())
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn(upstream_message, rendered)
+        self.assertNotIn("authorization_code", rendered)
+        self.assertIn("Request failed.", rendered)
 
     def test_landing_pages(self) -> None:
         english = self.client.get("/en/")

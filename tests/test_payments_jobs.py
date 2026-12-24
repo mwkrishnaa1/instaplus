@@ -81,6 +81,19 @@ class ActivationTests(unittest.TestCase):
             self.assertEqual(store.current("creator", 1)["plan"], "creator_pro")
             self.assertEqual(store.order("order_1")["payment_id"], "pay_1")
 
+    def test_usage_limit_is_enforced_by_atomic_increment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "usage.db")
+            try:
+                results = [
+                    store.consume("creator", 1, "ai_questions_per_day")
+                    for _ in range(4)
+                ]
+                self.assertEqual(results, [True, True, True, False])
+                self.assertEqual(store.used("creator", 1, "ai_questions_per_day"), 3)
+            finally:
+                store._db.close()
+
 
 class JobsTests(unittest.TestCase):
     def test_dedupe_retry_and_failure(self):

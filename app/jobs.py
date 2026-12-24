@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from .db import connect
+from .db import Migrations, connect, integrity_error_types
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -30,8 +34,7 @@ class JobsStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
+        Migrations(self._db, "jobs").run({1: SCHEMA})
 
     def enqueue(self, kind: str, dedupe_key: str, payload: dict[str, Any] | None = None,
                 run_at: int | None = None) -> bool:
@@ -41,8 +44,8 @@ class JobsStore:
                 "INSERT INTO jobs(kind, dedupe_key, payload, status, run_at, created_at, updated_at)"
                 " VALUES(?,?,?, 'PENDING', ?, ?, ?)",
                 (kind, dedupe_key, json.dumps(payload or {}), run_at or now, now, now))
-        except Exception:
-            self._db.commit()
+        except integrity_error_types():
+            self._db.rollback()
             return False
         self._db.commit()
         return True
@@ -109,7 +112,7 @@ class JobsStore:
                 break
             try:
                 handler(job)
-            except Exception as exc:  # job failures are recorded, never swallowed silently
+            except Exception as exc:  # noqa: BLE001 - job failures are persisted for retry
                 self.finish(job["id"], False, f"{type(exc).__name__}: {exc}")
             else:
                 self.finish(job["id"], True)
@@ -136,11 +139,14 @@ class Scheduler:
 
     def stop(self) -> None:
         self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
                 self.jobs.run_pending(self.handler)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - keep the background loop alive
+                log.error("background job scheduler iteration failed (%s)", type(exc).__name__)
             self._stop.wait(self.interval)

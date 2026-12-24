@@ -131,13 +131,13 @@ def classify_graph_error(status: int, payload: Any) -> ProfileError:
     low = message.lower()
 
     if status == 401 or code in (190, 102, 463, 467) or "access token" in low or "oauth" in low:
-        return AuthFailure(message)
+        return AuthFailure()
     if status == 429 or code in (4, 17, 32, 613) or "request limit" in low or "rate limit" in low:
-        return RateLimited(message)
+        return RateLimited()
     if code == 803 or status == 404 or "nonexisting" in low or "does not exist" in low or "invalid user" in low:
-        return AccountNotFound(message)
+        return AccountNotFound()
     if "unsupported request" in low or "not a business" in low or "business account" in low:
-        return UnsupportedAccount(message)
+        return UnsupportedAccount()
     if code in (10, 200) or status == 403 or "permission" in low or "private" in low:
-        return ProfileUnavailable(message)
-    return UpstreamFailure(message or f"HTTP {status}")
+        return ProfileUnavailable()
+    return UpstreamFailure()

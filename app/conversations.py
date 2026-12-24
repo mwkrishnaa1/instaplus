@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .db import connect
+from .db import Migrations, connect
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -38,8 +38,7 @@ class ConversationStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
+        Migrations(self._db, "conversations").run({1: SCHEMA})
 
     def create(self, owner_type: str, owner_id: int, agent: str, title: str = "") -> dict[str, Any]:
         if agent not in AGENTS:

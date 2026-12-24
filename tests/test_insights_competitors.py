@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 import time
@@ -11,11 +12,10 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app import webapp
-from app.ai import BRAND_SYSTEM, CREATOR_SYSTEM, Tools, ask, system_prompt
+from app.ai import BRAND_SYSTEM, CREATOR_SYSTEM, system_prompt
 from app.competitors import CompetitorStore, fetch_public
 from app.evidence import EvidenceStore
 from app.insights import audience_report, content_report, recommendations
-from app.market import MarketStore
 
 
 class FakeResponse:
@@ -71,6 +71,30 @@ class InsightTests(unittest.TestCase):
         self.assertEqual(report["best"][0]["media_id"], "m1")
         advice = recommendations(self.evidence, "creator", 1)
         self.assertTrue(advice[0]["evidence"])
+
+    def test_missing_media_metrics_and_timestamps_remain_unknown(self):
+        self.evidence.record_media("creator", 1, {"id": "missing", "media_type": "IMAGE"})
+        media = self.evidence.media("creator", 1)[0]
+        self.assertIsNone(media["posted_at"])
+        self.assertEqual(media["posted_at_status"], "missing")
+        self.assertEqual(media["likes_status"], "missing")
+        self.assertEqual(media["comments_status"], "missing")
+        report = content_report(self.evidence, "creator", 1)
+        self.assertFalse(report["engagement_available"])
+        self.assertEqual(report["unknown_engagement_count"], 1)
+        self.assertEqual(report["best"], [])
+
+    def test_observed_zero_is_not_treated_as_missing(self):
+        self.evidence.record_media("creator", 1, {
+            "id": "zero", "like_count": 0, "comments_count": 0,
+            "timestamp": "2026-01-01T00:00:00+0000",
+        })
+        media = self.evidence.media("creator", 1)[0]
+        self.assertEqual(media["likes_status"], "observed")
+        self.assertEqual(media["comments_status"], "observed")
+        report = content_report(self.evidence, "creator", 1)
+        self.assertTrue(report["engagement_available"])
+        self.assertEqual(report["best"][0]["engagement"], 0)
 
     def test_agents_have_separate_instructions(self):
         self.assertNotEqual(CREATOR_SYSTEM, BRAND_SYSTEM)
@@ -182,6 +206,24 @@ class CompetitorTests(unittest.TestCase):
         self.assertEqual(entry["engagement_history"][0]["avg_likes"], 15.0)
         self.assertEqual(entry["engagement_history"][0]["avg_comments"], 3.0)
         self.assertAlmostEqual(entry["engagement_history"][0]["engagement_rate"], 1.8)
+
+    def test_missing_engagement_components_do_not_create_zero_rates(self):
+        self.store.add(1, "rival")
+        account = self.store.list(1)[0]
+        self.store.record(account["id"], {
+            "followers_count": 1000,
+            "media": {"data": [{"like_count": 10}]},
+        }, captured_on=1000)
+        self.store.record(account["id"], {
+            "followers_count": 1000,
+            "media": {"data": [{"like_count": True, "comments_count": None}]},
+        }, captured_on=2000)
+        history = self.store.compare(1)[0]["engagement_history"]
+        self.assertIsNone(history[0]["avg_comments"])
+        self.assertIsNone(history[0]["engagement_rate"])
+        self.assertIsNone(history[1]["avg_likes"])
+        self.assertIsNone(history[1]["avg_comments"])
+        self.assertIsNone(history[1]["engagement_rate"])
 
     def test_removing_competitor_removes_only_its_snapshots(self):
         self.store.add(1, "rival")
@@ -308,8 +350,8 @@ class RouteStub:
         self.routes = routes
         self.calls = []
 
-    def get(self, url, params=None):
-        self.calls.append((url, params or {}))
+    def get(self, url, params=None, headers=None):
+        self.calls.append((url, params or {}, headers or {}))
         haystack = url + " " + " ".join(f"{k}={v}" for k, v in (params or {}).items())
         for fragment, payload, status in self.routes:
             if fragment in haystack:
@@ -322,8 +364,9 @@ class MetaErrorTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
-        from cryptography.fernet import Fernet
         import os
+
+        from cryptography.fernet import Fernet
         self._key = os.environ.get("TOKEN_ENCRYPTION_KEY")
         os.environ["TOKEN_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
         webapp.init(self.dir)
@@ -369,6 +412,66 @@ class MetaErrorTests(unittest.TestCase):
         self.assertEqual(refreshed["last_sync_status"], "FAILED")
         self.assertEqual(refreshed["status"], "CONNECTED")
 
+    def test_competitor_instagram_http_error_is_redacted(self):
+        brand_owner = webapp.accounts.create_user(
+            "http-redact-brand@example.com", "password123", "brand", "HTTP Redact"
+        )
+        brand = webapp.market.upsert_brand(
+            brand_owner["id"], brand_name="HTTP Redact", category="Tech"
+        )
+        webapp.social.connect(
+            "brand", brand["id"], "503", "httpredact",
+            "BUSINESS", "secret-token",
+        )
+        webapp.competitors.add(brand["id"], "http-rival")
+
+        from app.instagram import InstagramError
+        def fail(*args, **kwargs):
+            raise InstagramError(
+                "https://graph.instagram.com/http-rival?access_token=secret-token",
+                status=400,
+                code=100,
+            )
+
+        with patch.object(webapp, "fetch_public", side_effect=fail):
+            result = webapp.refresh_competitors(brand["id"], client=object())
+        rendered = json.dumps(result)
+        attempts = webapp.competitors.compare(brand["id"])
+        audit = json.dumps(attempts)
+        self.assertNotIn("secret-token", rendered)
+        self.assertNotIn("graph.instagram.com", rendered)
+        self.assertNotIn("secret-token", audit)
+        self.assertNotIn("graph.instagram.com", audit)
+        self.assertIn("Instagram could not complete", rendered)
+
+    def test_competitor_unexpected_error_is_redacted(self):
+        brand_owner = webapp.accounts.create_user(
+            "redact-brand@example.com", "password123", "brand", "Redact Brand"
+        )
+        brand = webapp.market.upsert_brand(
+            brand_owner["id"], brand_name="Redact", category="Tech"
+        )
+        webapp.social.connect(
+            "brand", brand["id"], "501", "redactbrand",
+            "BUSINESS", "secret-token",
+        )
+        webapp.competitors.add(brand["id"], "rival-secret")
+
+        def explode(*args, **kwargs):
+            raise RuntimeError(
+                "https://graph.example/secret?access_token=secret-token"
+            )
+
+        with patch.object(webapp, "fetch_public", side_effect=explode):
+            result = webapp.refresh_competitors(brand["id"], client=object())
+
+        rendered = json.dumps(result)
+        self.assertNotIn("secret-token", rendered)
+        self.assertNotIn("graph.example", rendered)
+        self.assertIn("unexpected sync error", rendered)
+        attempts = webapp.competitors.compare(brand["id"])
+        self.assertTrue(attempts)
+
     def test_competitor_partial_failure_is_reported_per_account(self):
         brand_owner = webapp.accounts.create_user("meta-brand@example.com", "password123",
                                                   "brand", "Meta Brand")
@@ -412,8 +515,16 @@ class MetaErrorTests(unittest.TestCase):
             result = webapp.refresh_competitors(brand["id"], client=stub)
 
         self.assertEqual(result["updated"], 1)
-        self.assertEqual(stub.calls[0][1]["access_token"], "expired-token")
-        self.assertEqual(stub.calls[1][1]["access_token"], "renewed-token")
+        self.assertNotIn("access_token", stub.calls[0][1])
+        self.assertNotIn("access_token", stub.calls[1][1])
+        self.assertEqual(
+            stub.calls[0][2]["Authorization"],
+            "Bearer expired-token",
+        )
+        self.assertEqual(
+            stub.calls[1][2]["Authorization"],
+            "Bearer renewed-token",
+        )
         self.assertEqual(webapp.social.token(account["id"]), "renewed-token")
 
     def test_competitor_auth_failure_stops_and_marks_sync(self):
@@ -421,8 +532,8 @@ class MetaErrorTests(unittest.TestCase):
                                                   "brand", "Meta Brand 2")
         brand = webapp.market.upsert_brand(brand_owner["id"], brand_name="Meta2",
                                            category="Tech")
-        account = webapp.social.connect("brand", brand["id"], "501", "metabrand2",
-                                        "BUSINESS", "token")
+        webapp.social.connect("brand", brand["id"], "501", "metabrand2",
+                              "BUSINESS", "token")
         webapp.competitors.add(brand["id"], "rivalthird")
         stub = RouteStub([("rivalthird", {"error": {"message": "expired", "code": 190}}, 401)])
         result = webapp.refresh_competitors(brand["id"], client=stub)

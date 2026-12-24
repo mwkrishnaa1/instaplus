@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -18,6 +20,10 @@ from tests.test_unified_login import handler
 
 class AuthRoutesTest(unittest.TestCase):
     def setUp(self) -> None:
+        self._key_patch = patch.dict(os.environ, {
+            "META_TOKEN_ENCRYPTION_KEY": "auth-routes-test-key-not-a-secret",
+        })
+        self._key_patch.start()
         self.tmp = tempfile.TemporaryDirectory()
         self.unified_store = TokenStore(Path(self.tmp.name) / "unified.db")
         self.provider = UnifiedLoginProvider(
@@ -49,6 +55,7 @@ class AuthRoutesTest(unittest.TestCase):
         self.lookups.close()
         main.provider, main.unified_token_store, main.cache, main.store = self._old
         self.tmp.cleanup()
+        self._key_patch.stop()
 
     def test_start_redirects_with_config_id_and_state(self) -> None:
         response = self.client.get("/auth/start", follow_redirects=False)

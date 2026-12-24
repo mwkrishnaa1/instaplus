@@ -8,6 +8,11 @@ import time
 import unittest
 from pathlib import Path
 
+from tests.postgres_safety import (
+    PostgresTestSafetyError,
+    validate_postgres_test_target,
+)
+
 PG_URL = os.environ.get("TEST_DATABASE_URL", "")
 
 TABLES = ("metric_snapshots", "media_items", "oauth_tokens", "oauth_states", "social_accounts",
@@ -16,46 +21,113 @@ TABLES = ("metric_snapshots", "media_items", "oauth_tokens", "oauth_states", "so
           "campaigns", "brand_profiles", "creator_profiles", "audit", "sessions", "users",
           "notifications", "conversation_messages", "conversations", "mandates",
           "webhook_events")
+TABLES = TABLES + ("lookups", "instagram_login", "unified_login", "db_migrations",
+                   "migration_probe")
 
 
-@unittest.skipUnless(PG_URL, "set TEST_DATABASE_URL to run PostgreSQL tests")
+@unittest.skipUnless(
+    PG_URL,
+    "PostgreSQL tests require TEST_DATABASE_URL and "
+    "ISG_CONFIRM_DISPOSABLE_TEST_DATABASE=1",
+)
 class PostgresTests(unittest.TestCase):
+    def setUp(self):
+        self._validate_active_database()
+
     @classmethod
     def setUpClass(cls):
-        os.environ["DATABASE_URL"] = PG_URL
-        from app.accounts import AccountStore
-        from app.billing import SubscriptionStore
-        from app.competitors import CompetitorStore
-        from app.conversations import ConversationStore
-        from app.db import connect
-        from app.notifications import NotificationStore
-        from app.evidence import EvidenceStore
-        from app.jobs import JobsStore
-        from app.market import MarketStore
-        from app.social import SocialStore
+        test_database_url = validate_postgres_test_target()
+        from app.db import _authorize_test_database
 
-        cls.stores = {"accounts": AccountStore, "market": MarketStore, "evidence": EvidenceStore,
-                      "social": SocialStore, "billing": SubscriptionStore,
-                      "competitors": CompetitorStore, "jobs": JobsStore,
-                      "notifications": NotificationStore, "conversations": ConversationStore}
-        cls.tmp = tempfile.mkdtemp()
-        cls.conn = connect(Path(cls.tmp) / "unused.db")
-        for table in TABLES:
-            try:
+        cls._authorize_test_database = _authorize_test_database
+        cls._authorize_test_database(test_database_url)
+        cls._previous_database_url = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = test_database_url
+        try:
+            from app.accounts import AccountStore
+            from app.billing import SubscriptionStore
+            from app.competitors import CompetitorStore
+            from app.conversations import ConversationStore
+            from app.db import connect
+            from app.evidence import EvidenceStore
+            from app.jobs import JobsStore
+            from app.market import MarketStore
+            from app.notifications import NotificationStore
+            from app.social import SocialStore
+            from app.store import LookupStore
+            from app.tokens import TokenStore
+
+            cls.stores = {
+                "accounts": AccountStore,
+                "market": MarketStore,
+                "evidence": EvidenceStore,
+                "social": SocialStore,
+                "billing": SubscriptionStore,
+                "competitors": CompetitorStore,
+                "jobs": JobsStore,
+                "notifications": NotificationStore,
+                "conversations": ConversationStore,
+                "lookups": LookupStore,
+                "instagram_login": TokenStore,
+                "unified_login": TokenStore,
+            }
+            cls.tmp = tempfile.TemporaryDirectory()
+            cls.conn = connect(Path(cls.tmp.name) / "unused.db")
+            for table in TABLES:
                 cls.conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
-            except Exception:
-                pass
-        cls.conn.commit()
-        cls.init_stores()
+            cls.conn.commit()
+            cls.init_stores()
+        except BaseException:
+            cls._close_stores()
+            cls._restore_database_url()
+            raise
+
+    @classmethod
+    def _validate_active_database(cls):
+        test_database_url = validate_postgres_test_target()
+        if os.environ.get("DATABASE_URL") != test_database_url:
+            raise PostgresTestSafetyError(
+                "DATABASE_URL must match the validated TEST_DATABASE_URL."
+            )
+        return test_database_url
 
     @classmethod
     def init_stores(cls):
+        cls._validate_active_database()
         for name, factory in cls.stores.items():
-            setattr(cls, name, factory(Path(cls.tmp) / f"{name}.db"))
+            old_store = getattr(cls, name, None)
+            if old_store is not None:
+                old_store._db.close()
+            setattr(cls, name, factory(Path(cls.tmp.name) / f"{name}.db"))
 
     @classmethod
     def tearDownClass(cls):
-        os.environ.pop("DATABASE_URL", None)
+        cls._close_stores()
+        cls._restore_database_url()
+        cls.tmp.cleanup()
+
+    @classmethod
+    def _close_stores(cls):
+        for name in getattr(cls, "stores", {}):
+            store = getattr(cls, name, None)
+            if store is not None:
+                store._db.close()
+        connection = getattr(cls, "conn", None)
+        if connection is not None:
+            connection.close()
+        from app.db import close_pool
+
+        close_pool()
+
+    @classmethod
+    def _restore_database_url(cls):
+        authorize = getattr(cls, "_authorize_test_database", None)
+        if authorize is not None:
+            authorize(None)
+        if cls._previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = cls._previous_database_url
 
     def test_every_store_initialises_twice_without_error(self):
         self.init_stores()
@@ -72,8 +144,14 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual(self.market.campaigns_for_brand(brand["id"])[0]["id"], campaign["id"])
 
     def test_foreign_keys_are_enforced(self):
-        with self.assertRaises(Exception):
+        from app.db import is_integrity_error
+
+        try:
             self.market.upsert_brand(999999, brand_name="Ghost", category="Beauty")
+        except Exception as exc:  # noqa: BLE001 - backend-specific integrity exception
+            self.assertTrue(is_integrity_error(exc))
+        else:
+            self.fail("foreign-key violation was not raised")
 
     def test_evidence_roundtrip_and_tenant_filter(self):
         now = int(time.time())
@@ -90,7 +168,7 @@ class PostgresTests(unittest.TestCase):
         def worker(n):
             try:
                 self.evidence.record("creator", 900 + n, "followers", n, "API_VERIFIED")
-            except Exception as exc:  # surfaced below
+            except Exception as exc:  # noqa: BLE001 - collect worker errors for assertion
                 errors.append(exc)
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
@@ -102,7 +180,6 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual(self.evidence.coverage("creator", 900)["followers"]["samples"], 1)
 
     def test_jobs_claim_once_across_connections(self):
-        from app.jobs import JobsStore
         self.assertTrue(self.jobs.enqueue("sync_account", f"pg-{time.time()}"))
         first = self.jobs.claim()
         second = self.jobs.claim()
@@ -110,7 +187,9 @@ class PostgresTests(unittest.TestCase):
         self.assertIsNone(second)
 
     def test_column_migration_preserves_existing_rows(self):
+        self._validate_active_database()
         from app.db import ensure_column
+
         self.conn.execute("DROP TABLE IF EXISTS migration_probe")
         self.conn.execute("CREATE TABLE migration_probe (id SERIAL PRIMARY KEY, name TEXT)")
         self.conn.execute("INSERT INTO migration_probe(name) VALUES('keep me')")
@@ -133,7 +212,6 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual(self.accounts.by_email(user["email"])["name"], "Ünïcode Ñame")
 
     def test_concurrent_job_claims_are_unique(self):
-        from app.jobs import JobsStore
         stamp = time.time()
         keys = [f"pg-conc-{stamp}-{i}" for i in range(8)]
         for key in keys:
@@ -219,7 +297,7 @@ class PostgresTests(unittest.TestCase):
         def worker():
             try:
                 claimed = self.billing.claim_event(event)
-            except Exception:
+            except Exception:  # noqa: BLE001 - a failed claim is reported as false
                 claimed = False
             with lock:
                 results.append(claimed)

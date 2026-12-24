@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .db import connect, ensure_column
+from .db import (
+    Migrations,
+    atomic,
+    connect,
+    ensure_column,
+    integrity_error_types,
+    is_postgres,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -80,14 +88,20 @@ PLANS: dict[str, dict[str, Any]] = {
 DEFAULTS = {"creator": "creator_free", "brand": "brand_starter"}
 
 
+def _upgrade_subscription_expiry(conn: Any) -> None:
+    ensure_column(conn, "subscriptions", "expires_at", "INTEGER", commit=False)
+    ensure_column(conn, "subscriptions", "cancelled_at", "INTEGER", commit=False)
+
+
 class SubscriptionStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._lock = threading.RLock()
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
-        ensure_column(self._db, "subscriptions", "expires_at", "INTEGER")
-        ensure_column(self._db, "subscriptions", "cancelled_at", "INTEGER")
+        Migrations(self._db, "billing").run({
+            1: SCHEMA,
+            2: ("subscription_expiry_and_cancellation_columns_v2", _upgrade_subscription_expiry),
+        })
 
     def current(self, owner_type: str, owner_id: int) -> dict[str, Any]:
         row = self._db.execute(
@@ -132,16 +146,32 @@ class SubscriptionStore:
 
     def mark_paid(self, order_id: str, payment_id: str) -> dict[str, Any]:
         """The only path that activates a plan. Callers must verify the payment first."""
-        order = self.order(order_id)
-        if order is None:
-            raise ValueError("unknown order")
-        if order["status"] == "PAID":
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
+        with self._lock, atomic(self._db, immediate=True):
+            row = self._db.execute(
+                "SELECT * FROM subscription_orders WHERE order_id=?" + lock_clause,
+                (order_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown order")
+            order = dict(row)
+            if order["status"] == "PAID":
+                return self.current(order["owner_type"], order["owner_id"])
+            self._db.execute(
+                "UPDATE subscription_orders SET status='PAID', payment_id=?, verified_at=?"
+                " WHERE order_id=?", (payment_id, int(time.time()), order_id))
+            now = int(time.time())
+            days = PLANS[order["plan"]].get("period_days") or 0
+            expires_at = now + days * 86400 if days else None
+            self._db.execute(
+                "INSERT INTO subscriptions(owner_type, owner_id, plan, status, started_at,"
+                " expires_at, cancelled_at) VALUES(?,?,?, 'ACTIVE', ?, ?, NULL)"
+                " ON CONFLICT(owner_type, owner_id) DO UPDATE SET plan=excluded.plan,"
+                " status='ACTIVE', started_at=excluded.started_at,"
+                " expires_at=excluded.expires_at, cancelled_at=NULL",
+                (order["owner_type"], order["owner_id"], order["plan"], now, expires_at),
+            )
             return self.current(order["owner_type"], order["owner_id"])
-        self._db.execute(
-            "UPDATE subscription_orders SET status='PAID', payment_id=?, verified_at=?"
-            " WHERE order_id=?", (payment_id, int(time.time()), order_id))
-        self._db.commit()
-        return self.assign(order["owner_type"], order["owner_id"], order["plan"])
 
     def create_mandate(self, owner_type: str, owner_id: int, plan: str,
                        subscription_id: str, total_count: int = 0,
@@ -205,25 +235,29 @@ class SubscriptionStore:
     def claim_event(self, event_id: str, provider: str = "razorpay") -> bool:
         """True the first time an event is seen; False for a replay."""
         try:
-            self._db.execute(
-                "INSERT INTO webhook_events(event_id, provider, received_at) VALUES(?,?,?)",
-                (event_id, provider, int(time.time())))
-        except Exception:
-            self._db.commit()
+            with self._lock, atomic(self._db, immediate=True):
+                self._db.execute(
+                    "INSERT INTO webhook_events(event_id, provider, received_at) VALUES(?,?,?)",
+                    (event_id, provider, int(time.time())))
+        except integrity_error_types():
             return False
-        self._db.commit()
         return True
 
     def mark_refunded(self, order_id: str) -> None:
-        self._db.execute("UPDATE subscription_orders SET status='REFUNDED' WHERE order_id=?",
-                         (order_id,))
-        order = self.order(order_id)
-        if order:
-            self._db.execute(
-                "UPDATE subscriptions SET status='CANCELLED', cancelled_at=?"
-                " WHERE owner_type=? AND owner_id=?",
-                (int(time.time()), order["owner_type"], order["owner_id"]))
-        self._db.commit()
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
+        with self._lock, atomic(self._db, immediate=True):
+            row = self._db.execute(
+                "SELECT * FROM subscription_orders WHERE order_id=?" + lock_clause,
+                (order_id,),
+            ).fetchone()
+            self._db.execute("UPDATE subscription_orders SET status='REFUNDED' WHERE order_id=?",
+                             (order_id,))
+            if row:
+                order = dict(row)
+                self._db.execute(
+                    "UPDATE subscriptions SET status='CANCELLED', cancelled_at=?"
+                    " WHERE owner_type=? AND owner_id=?",
+                    (int(time.time()), order["owner_type"], order["owner_id"]))
 
     def mark_failed(self, order_id: str, reason: str = "") -> None:
         self._db.execute(
@@ -316,14 +350,15 @@ class SubscriptionStore:
         return self.used(owner_type, owner_id, feature) < int(limit)
 
     def consume(self, owner_type: str, owner_id: int, feature: str) -> bool:
-        if not self.can_use(owner_type, owner_id, feature):
+        limit = self.entitlement(owner_type, owner_id)["limits"].get(feature)
+        if limit is None or int(limit) <= 0:
             return False
         period = time.strftime("%Y-%m-%d")
-        self._db.execute(
-            "INSERT INTO usage_counters(owner_type, owner_id, feature, period, used)"
-            " VALUES(?,?,?,?,1)"
-            " ON CONFLICT(owner_type, owner_id, feature, period)"
-            " DO UPDATE SET used=used+1",
-            (owner_type, owner_id, feature, period))
-        self._db.commit()
-        return True
+        with self._lock, atomic(self._db, immediate=True):
+            cursor = self._db.execute(
+                "INSERT INTO usage_counters(owner_type, owner_id, feature, period, used)"
+                " VALUES(?,?,?,?,1)"
+                " ON CONFLICT(owner_type, owner_id, feature, period)"
+                " DO UPDATE SET used=used+1 WHERE usage_counters.used < ?",
+                (owner_type, owner_id, feature, period, int(limit)))
+            return cursor.rowcount == 1

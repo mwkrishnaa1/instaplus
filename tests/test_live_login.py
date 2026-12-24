@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import unittest
 
 from tests.live_gate import live_skip_reason

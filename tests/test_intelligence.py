@@ -14,8 +14,8 @@ from app.ai import Tools, ask
 from app.billing import SubscriptionStore
 from app.evidence import EvidenceStore
 from app.instagram import authorize_url, exchange_code, sync_account
-from app.matching import match_creators, score_creator
 from app.market import MarketStore
+from app.matching import match_creators, score_creator
 from app.social import SocialStore, decrypt, encrypt
 
 
@@ -200,6 +200,16 @@ class BillingTests(unittest.TestCase):
 
 
 class SocialTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_key = os.environ.get("META_TOKEN_ENCRYPTION_KEY")
+        os.environ["META_TOKEN_ENCRYPTION_KEY"] = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+
+    def tearDown(self) -> None:
+        if self._old_key is None:
+            os.environ.pop("META_TOKEN_ENCRYPTION_KEY", None)
+        else:
+            os.environ["META_TOKEN_ENCRYPTION_KEY"] = self._old_key
+
     def test_tokens_are_encrypted_and_revoked(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             store = SocialStore(Path(tmp) / "s.db")

@@ -18,11 +18,12 @@ class LiveLLMTests(unittest.TestCase):
         self.assertGreater(result["latency_ms"], 0)
 
     def test_answer_uses_llm_mode(self):
+        import tempfile
+        from pathlib import Path
+
         from app.ai import Tools, ask
         from app.evidence import EvidenceStore
         from app.market import MarketStore
-        import tempfile
-        from pathlib import Path
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         tools = Tools(EvidenceStore(Path(tmp.name) / "e.db"),

@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .db import connect
+from .db import Migrations, connect, integrity_error_types
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notifications (
@@ -30,8 +30,7 @@ class NotificationStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._db = connect(self.path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
+        Migrations(self._db, "notifications").run({1: SCHEMA})
 
     def add(self, owner_type: str, owner_id: int, kind: str, title: str, body: str = "",
             link: str = "", dedupe_key: str | None = None) -> bool:
@@ -41,7 +40,7 @@ class NotificationStore:
                 " dedupe_key, created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (owner_type, owner_id, kind, title[:200], body[:1000], link[:300],
                  dedupe_key, int(time.time())))
-        except Exception:
+        except integrity_error_types():
             self._db.commit()
             return False
         self._db.commit()

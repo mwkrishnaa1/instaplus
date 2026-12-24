@@ -1,33 +1,45 @@
 from __future__ import annotations
 
+import base64
 import csv
-import io
-import secrets
 import hashlib
+import hmac
+import io
 import json
+import logging
 import os
+import secrets
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from . import payments_gateway as gateway
 from .accounts import AccountStore
 from .ai import LLM, Tools, ask
 from .billing import PLANS, SubscriptionStore
-from .evidence import EvidenceStore
-from .instagram import (InstagramError, authorize_url, exchange_code,
-                        long_lived_token, refresh_token, sync_account)
-from .market import MarketStore
-from .matching import match_creators
-from . import payments_gateway as gateway
 from .competitors import CompetitorStore, fetch_public
 from .conversations import ConversationStore
+from .db import is_postgres
+from .evidence import EvidenceStore
 from .insights import audience_report, content_report, recommendations
+from .instagram import (
+    InstagramError,
+    authorize_url,
+    exchange_code,
+    long_lived_token,
+    refresh_token,
+    sync_account,
+)
 from .jobs import JobsStore, Scheduler
+from .market import MarketStore
+from .matching import match_creators
 from .notifications import NotificationStore
 from .social import SocialStore, key_is_default
+
+log = logging.getLogger("insta-stories-viewer.webapp")
 
 router = APIRouter()
 accounts: AccountStore
@@ -75,10 +87,149 @@ def close_stores() -> None:
             if connection is not None:
                 try:
                     connection.close()
-                except Exception:
-                    pass
+                except Exception:  # noqa: BLE001 - cleanup must be redacted
+                    log.warning("could not close a database store")
     finally:
         _initialized = False
+
+
+def _migration_ledger_matches(rows: list[Any]) -> bool:
+    """Require every authoritative migration row to be present with the exact checksum."""
+    from scripts.db_migrate import migration_catalog
+
+    catalog = migration_catalog()
+    seen: set[tuple[str, int]] = set()
+    ledger: dict[tuple[str, int], str] = {}
+    for row in rows:
+        component = str(row["component"])
+        version = int(row["version"])
+        checksum = str(row["checksum"])
+        key = (component, version)
+        if key in seen:
+            return False
+        seen.add(key)
+        ledger[key] = checksum
+
+    expected_components = set(catalog)
+    actual_components = {component for component, _ in seen}
+    if actual_components != expected_components:
+        return False
+
+    for component, migrations in catalog.items():
+        expected_versions = set(migrations)
+        actual_versions = {
+            version for (ledger_component, version) in seen
+            if ledger_component == component
+        }
+        if actual_versions != expected_versions:
+            return False
+        for version, migration in migrations.items():
+            signature = migration if isinstance(migration, str) else migration[0]
+            checksum = hashlib.sha256(signature.encode("utf-8")).hexdigest()
+            if ledger[(component, version)] != checksum:
+                return False
+    return True
+
+
+def _sqlite_store_ledger_matches(store: Any, component: str) -> bool:
+    """Require one SQLite store ledger to contain exactly its authoritative rows."""
+    from scripts.db_migrate import migration_catalog
+
+    catalog = migration_catalog()
+    migrations = catalog.get(component)
+    if migrations is None:
+        return False
+    rows = store._db.execute(
+        "SELECT component, version, checksum FROM db_migrations"
+    ).fetchall()
+    seen: set[tuple[str, int]] = set()
+    ledger: dict[tuple[str, int], str] = {}
+    for row in rows:
+        key = (str(row["component"]), int(row["version"]))
+        if key in seen:
+            return False
+        seen.add(key)
+        ledger[key] = str(row["checksum"])
+    expected = {(component, version) for version in migrations}
+    if seen != expected:
+        return False
+    for version, migration in migrations.items():
+        signature = migration if isinstance(migration, str) else migration[0]
+        if component == "market" and isinstance(signature, str):
+            signature = signature.replace(
+                " REFERENCES users(id) ON DELETE CASCADE", ""
+            )
+        checksum = hashlib.sha256(signature.encode("utf-8")).hexdigest()
+        if ledger[(component, version)] != checksum:
+            return False
+    return True
+
+
+def database_ready(*additional_stores: Any) -> bool:
+    if not _initialized:
+        return False
+    try:
+        from .social import key_is_default
+
+        if key_is_default():
+            return False
+        stores = (
+            accounts, market, evidence, billing, social, jobs, competitors,
+            conversations, notifications, *additional_stores,
+        )
+        for store in stores:
+            if store._db.execute("SELECT 1").fetchone() is None:
+                return False
+        db = accounts._db
+        if is_postgres():
+            from .db import pool_cleanup_status
+
+            if any(pool_cleanup_status().values()):
+                return False
+            ledger = db.execute(
+                "SELECT to_regclass('db_migrations') AS name"
+            ).fetchone()
+            if not ledger or not ledger["name"]:
+                return False
+        else:
+            ledger = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_migrations'"
+            ).fetchone()
+            if ledger is None:
+                return False
+            store_components = (
+                (accounts, "accounts"),
+                (market, "market"),
+                (evidence, "evidence"),
+                (billing, "billing"),
+                (social, "social"),
+                (jobs, "jobs"),
+                (competitors, "competitors"),
+                (conversations, "conversations"),
+                (notifications, "notifications"),
+            )
+            for store, component in store_components:
+                if not _sqlite_store_ledger_matches(store, component):
+                    return False
+            for store in additional_stores:
+                component = getattr(store, "_table", "")
+                if component in {"instagram_login", "unified_login"}:
+                    if not _sqlite_store_ledger_matches(store, component):
+                        return False
+                elif getattr(store, "path", None) is not None:
+                    stem = getattr(store.path, "stem", "")
+                    if stem == "lookups" and not _sqlite_store_ledger_matches(store, "lookups"):
+                        return False
+        if is_postgres():
+            rows = db.execute(
+                "SELECT component, version, checksum FROM db_migrations"
+            ).fetchall()
+            if not _migration_ledger_matches(rows):
+                return False
+    except Exception:  # noqa: BLE001 - readiness must not expose backend errors
+        return False
+    return True
+
 
 def init_once(data_dir: Any) -> None:
     """Initialise only when nothing has been initialised yet (tests set their own dir)."""
@@ -232,7 +383,7 @@ async def collaborations_page(request: Request) -> Response:
     user = current_user(request)
     if user is None:
         return go("/login")
-    kind, owner_id = _owner(user)
+    _kind, owner_id = _owner(user)
     if not owner_id:
         return go("/app/")
     if user["role"] == "creator":
@@ -618,7 +769,7 @@ async def analytics_csv(request: Request) -> Response:
     writer = csv.writer(out)
     writer.writerow(["captured_at", "followers", "source_label"])
     for row in market.series("brand_snapshots", brand["id"], days=730):
-        writer.writerow([datetime.fromtimestamp(row["captured_at"], timezone.utc).date().isoformat(),
+        writer.writerow([datetime.fromtimestamp(row["captured_at"], UTC).date().isoformat(),
                          row["followers"], row["source_label"]])
     return Response(out.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": 'attachment; filename="follower-snapshots.csv"'})
@@ -661,7 +812,7 @@ def build_graph(series: list[dict[str, Any]], collabs: list[dict[str, Any]]) -> 
             continue
         stamp = collab.get("started_at") or 0
         nearest = min(series, key=lambda r: abs(r["captured_at"] - stamp))
-        label = datetime.fromtimestamp(nearest["captured_at"], timezone.utc).strftime("%B")
+        label = datetime.fromtimestamp(nearest["captured_at"], UTC).strftime("%B")
         markers.append({
             "id": collab["id"],
             "x": round(sx(nearest["captured_at"]), 1),
@@ -684,7 +835,7 @@ def _owner(user: Any) -> tuple[str, int]:
 
 
 def _profile_ready(user: Any) -> bool:
-    kind, owner_id = _owner(user)
+    _kind, owner_id = _owner(user)
     return bool(owner_id)
 
 
@@ -692,13 +843,16 @@ def sync_one(account: dict[str, Any], client: Any = None) -> dict[str, Any]:
     """Sync one connected account, refreshing an expired token when possible."""
     import httpx
     web = _web()
-    with (httpx.Client(timeout=30) if client is None else _nullcontext(client)) as client:
+    log_id = social.start_sync(account["id"])
+    metric_count = 0
+    media_count = 0
+    with (httpx.Client(timeout=30) if client is None else _nullcontext(client)) as active_client:
         token = social.token(account["id"])
         if token is None and web.settings.meta_app_secret:
             stale = social.token(account["id"], allow_expired=True)
             if stale:
                 try:
-                    body = refresh_token(client, stale)
+                    body = refresh_token(active_client, stale)
                     token = body["access_token"]
                     social.replace_token(account["id"], token,
                                          int(time.time()) + int(body.get("expires_in", 0) or 0)
@@ -707,15 +861,20 @@ def sync_one(account: dict[str, Any], client: Any = None) -> dict[str, Any]:
                     token = None
         if token is None:
             social.mark_sync(account["id"], "FAILED", "token expired or revoked")
+            social.finish_sync(log_id, "FAILED", "token expired or revoked")
             raise InstagramError("token expired or revoked")
         try:
-            result = sync_account(client, token, evidence, account["owner_type"], account["owner_id"])
+            result = sync_account(active_client, token, evidence, account["owner_type"], account["owner_id"])
         except InstagramError as exc:
             social.mark_sync(account["id"], "FAILED", exc.reconnect_hint)
+            social.finish_sync(log_id, "FAILED", exc.reconnect_hint)
             if exc.auth_failed:
                 social.mark_status(account["id"], "REVOKED")
             raise
         social.mark_sync(account["id"], "OK")
+        metric_count = len(result.get("metrics", {}))
+        media_count = int(result.get("media_count", 0))
+        social.finish_sync(log_id, "OK", "sync completed", media_count, metric_count)
         return result
 
 
@@ -727,13 +886,13 @@ def refresh_competitors(brand_id: int, client: Any = None) -> dict[str, Any]:
     import httpx
     updated, errors = 0, []
     refresh_enabled = bool(_web().settings.meta_app_secret)
-    with (httpx.Client(timeout=30) if client is None else _nullcontext(client)) as client:
+    with (httpx.Client(timeout=30) if client is None else _nullcontext(client)) as active_client:
         token = social.token(account["id"])
         if token is None and refresh_enabled:
             stale = social.token(account["id"], allow_expired=True)
             if stale:
                 try:
-                    body = refresh_token(client, stale)
+                    body = refresh_token(active_client, stale)
                     token = body["access_token"]
                     social.replace_token(
                         account["id"], token,
@@ -748,7 +907,7 @@ def refresh_competitors(brand_id: int, client: Any = None) -> dict[str, Any]:
             return {"updated": 0, "errors": ["brand token expired or revoked"]}
         for entry in competitors.list(brand_id):
             try:
-                data = fetch_public(client, token, account["ig_user_id"], entry["ig_username"])
+                data = fetch_public(active_client, token, account["ig_user_id"], entry["ig_username"])
             except InstagramError as exc:
                 detail = f"@{entry['ig_username']}: {exc.reconnect_hint}"
                 competitors.record_attempt(entry["id"], detail)
@@ -758,9 +917,12 @@ def refresh_competitors(brand_id: int, client: Any = None) -> dict[str, Any]:
                     social.mark_status(account["id"], "REVOKED")
                     break
                 continue
-            except Exception as exc:
-                competitors.record_attempt(entry["id"], f"{type(exc).__name__}: {exc}")
-                errors.append(f"@{entry['ig_username']}: {exc}")
+            except Exception:  # noqa: BLE001 - never persist exception details
+                competitors.record_attempt(
+                    entry["id"],
+                    f"@{entry['ig_username']}: unexpected sync error",
+                )
+                errors.append(f"@{entry['ig_username']}: unexpected sync error")
                 continue
             if data:
                 competitors.record(entry["id"], data)
@@ -776,7 +938,7 @@ class _nullcontext:
     def __enter__(self) -> Any:
         return self.value
 
-    def __exit__(self, *exc: Any) -> bool:
+    def __exit__(self, *exc: object) -> bool:
         return False
 
 
@@ -793,7 +955,7 @@ def dispatch_renewal_reminders(now: int | None = None) -> int:
     created = 0
     for subscription in billing.renewals_due(within_days=3, now=now):
         expires = int(subscription["expires_at"])
-        when = datetime.fromtimestamp(expires, timezone.utc).strftime("%d %b %Y")
+        when = datetime.fromtimestamp(expires, UTC).strftime("%d %b %Y")
         if notifications.add(
                 subscription["owner_type"], subscription["owner_id"], "renewal",
                 "Your plan expires soon",
@@ -876,130 +1038,6 @@ def stop_scheduler() -> None:
         scheduler = None
 
 
-@router.get("/app/instagram", response_class=HTMLResponse)
-async def instagram_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    web = _web()
-    account = social.account(kind, owner_id) if owner_id else None
-    return render(request, "instagram.html", account=account,
-                  configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret),
-                  coverage=evidence.coverage(kind, owner_id) if owner_id else {},
-                  profile_ready=bool(owner_id), error="")
-
-
-@router.get("/app/instagram/connect")
-async def instagram_connect(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    if not owner_id:
-        return go("/app/instagram")
-    web = _web()
-    if not (web.settings.meta_app_id and web.settings.meta_app_secret):
-        return render(request, "instagram.html", account=None, configured=False,
-                      coverage={}, profile_ready=True,
-                      error="Instagram is not configured on this deployment. "
-                            "META_APP_ID and META_APP_SECRET are missing.")
-    if key_is_default():
-        return render(request, "instagram.html", account=None, configured=False,
-                      coverage={}, profile_ready=True,
-                      error="Token encryption key is not configured. Set TOKEN_ENCRYPTION_KEY "
-                            "before connecting accounts.")
-    state = social.start_state(kind, owner_id)
-    redirect_uri = str(request.url_for("instagram_callback"))
-    return RedirectResponse(authorize_url(web.settings.meta_app_id, redirect_uri, state),
-                            status_code=303)
-
-
-@router.get("/app/instagram/callback", name="instagram_callback", response_class=HTMLResponse)
-async def instagram_callback(request: Request, code: str = "", state: str = "",
-                             error: str = "") -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    if error:
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True, error=f"Instagram returned: {error}")
-    pending = social.consume_state(state)
-    if pending is None or not code:
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True, error="This connection link expired. Please try again.")
-    kind, owner_id = _owner(user)
-    if (pending["owner_type"], int(pending["owner_id"])) != (kind, int(owner_id)):
-        market.audit(user["id"], "oauth_state_mismatch", "social_account", None,
-                     {"state_owner_type": pending["owner_type"]})
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True,
-                      error="This connection link belongs to a different account.", status=403)
-    web = _web()
-    import httpx
-    try:
-        with httpx.Client(timeout=30) as client:
-            token_body = exchange_code(client, web.settings.meta_app_id,
-                                       web.settings.meta_app_secret,
-                                       str(request.url_for("instagram_callback")), code)
-            short = token_body["access_token"]
-            try:
-                long_body = long_lived_token(client, web.settings.meta_app_secret, short)
-                token, expires_in = long_body["access_token"], long_body.get("expires_in")
-            except InstagramError:
-                token, expires_in = short, None
-            result = sync_account(client, token, evidence, pending["owner_type"],
-                                  pending["owner_id"])
-            profile = result.get("profile", {})
-            account = social.connect(
-                pending["owner_type"], pending["owner_id"],
-                str(profile.get("user_id") or token_body.get("user_id", "")),
-                str(profile.get("username", "")), str(profile.get("account_type", "PROFESSIONAL")),
-                token, "instagram_business_basic,instagram_business_manage_insights",
-                int(time.time()) + int(expires_in) if expires_in else None)
-            social.mark_sync(account["id"], "OK")
-    except (InstagramError, KeyError, httpx.HTTPError) as exc:
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True, error=f"Connection failed: {exc}")
-    market.audit(user["id"], "instagram_connected", "social_account", account["id"])
-    return go("/app/instagram")
-
-
-@router.post("/app/instagram/sync")
-async def instagram_sync(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    form = await request.form()
-    account = social.account(kind, owner_id) if owner_id else None
-    if account is None or not _check_csrf(request, form):
-        return go("/app/instagram")
-    try:
-        result = sync_one(account)
-        market.audit(user["id"], "instagram_synced", "social_account", account["id"],
-                     {"metrics": result["metrics"]})
-    except InstagramError as exc:
-        hint = "Instagram rate limit reached; try again later." if exc.rate_limited else str(exc)
-        return render(request, "instagram.html", account=social.account(kind, owner_id),
-                      configured=True, coverage=evidence.coverage(kind, owner_id),
-                      profile_ready=True, error=f"Sync failed: {hint}")
-    return go("/app/instagram")
-
-
-@router.post("/app/instagram/disconnect")
-async def instagram_disconnect(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    form = await request.form()
-    if owner_id and _check_csrf(request, form):
-        social.disconnect(kind, owner_id)
-        market.audit(user["id"], "instagram_disconnected", "social_account", None)
-    return go("/app/instagram")
-
-
 @router.get("/app/ai", response_class=HTMLResponse)
 async def ai_page(request: Request) -> Response:
     user = current_user(request)
@@ -1047,8 +1085,6 @@ async def ai_ask(request: Request) -> Response:
             return go("/app/ai")
     if conversation is None:
         conversation = conversations.create(kind, owner_id, kind, question[:80])
-    remaining = max(0, plan["limits"]["ai_questions_per_day"]
-                    - billing.used(kind, owner_id, "ai_questions_per_day"))
     if not billing.consume(kind, owner_id, "ai_questions_per_day"):
         return render(request, "ai.html", answer={
             "answer": "You have reached today's question limit for your plan. "
@@ -1145,8 +1181,6 @@ async def subscription_page(request: Request) -> Response:
     if user is None:
         return go("/login")
     kind, owner_id = _owner(user)
-    plan = billing.current(kind, owner_id) if owner_id else None
-    options = {name: cfg for name, cfg in PLANS.items() if cfg["audience"] == kind}
     return render(request, "subscription.html", error="",
                   **subscription_context(kind, owner_id))
 
@@ -1420,9 +1454,15 @@ async def instagram_page(request: Request) -> Response:
     kind, owner_id = _owner(user)
     web = _web()
     account = social.account(kind, owner_id) if owner_id else None
+    token_status = social.token_status(account["id"]) if account else {
+        "present": False, "expired": False, "revoked": False, "expires_at": None
+    }
+    sync_history = social.sync_history(account["id"]) if account else []
+    media = evidence.media(kind, owner_id, 25) if owner_id else []
     return render(request, "instagram.html", account=account,
                   configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret),
                   coverage=evidence.coverage(kind, owner_id) if owner_id else {},
+                  media=media, token_status=token_status, sync_history=sync_history,
                   profile_ready=bool(owner_id), error="")
 
 
@@ -1446,7 +1486,11 @@ async def instagram_connect(request: Request) -> Response:
                       error="Token encryption key is not configured. Set TOKEN_ENCRYPTION_KEY "
                             "before connecting accounts.")
     state = social.start_state(kind, owner_id)
-    redirect_uri = str(request.url_for("instagram_callback"))
+    redirect_uri = web.settings.meta_redirect_uri or str(request.url_for("instagram_callback"))
+    if not redirect_uri.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+        return render(request, "instagram.html", account=None, configured=True,
+                      coverage={}, profile_ready=True,
+                      error="META_REDIRECT_URI must be an approved HTTPS URL or local HTTP URL.")
     return RedirectResponse(authorize_url(web.settings.meta_app_id, redirect_uri, state),
                             status_code=303)
 
@@ -1472,12 +1516,13 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
                       profile_ready=True,
                       error="This connection link belongs to a different account.", status=403)
     web = _web()
+    redirect_uri = web.settings.meta_redirect_uri or str(request.url_for("instagram_callback"))
     import httpx
     try:
         with httpx.Client(timeout=30) as client:
             token_body = exchange_code(client, web.settings.meta_app_id,
                                        web.settings.meta_app_secret,
-                                       str(request.url_for("instagram_callback")), code)
+                                       redirect_uri, code)
             short = token_body["access_token"]
             try:
                 long_body = long_lived_token(client, web.settings.meta_app_secret, short)
@@ -1494,9 +1539,10 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
                 token, "instagram_business_basic,instagram_business_manage_insights",
                 int(time.time()) + int(expires_in) if expires_in else None)
             social.mark_sync(account["id"], "OK")
-    except (InstagramError, KeyError, httpx.HTTPError) as exc:
+    except (InstagramError, KeyError, httpx.HTTPError):
         return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True, error=f"Connection failed: {exc}")
+                      profile_ready=True,
+                      error="Connection failed. Verify the Meta configuration and account permissions.")
     market.audit(user["id"], "instagram_connected", "social_account", account["id"])
     return go("/app/instagram")
 
@@ -1516,9 +1562,15 @@ async def instagram_sync(request: Request) -> Response:
         market.audit(user["id"], "instagram_synced", "social_account", account["id"],
                      {"metrics": result["metrics"]})
     except InstagramError as exc:
-        hint = "Instagram rate limit reached; try again later." if exc.rate_limited else str(exc)
+        hint = (
+            "Instagram rate limit reached; try again later."
+            if exc.rate_limited
+            else exc.reconnect_hint
+        )
         return render(request, "instagram.html", account=social.account(kind, owner_id),
                       configured=True, coverage=evidence.coverage(kind, owner_id),
+                      media=evidence.media(kind, owner_id, 25),
+                      sync_history=social.sync_history(account["id"]),
                       profile_ready=True, error=f"Sync failed: {hint}")
     return go("/app/instagram")
 
@@ -1532,140 +1584,63 @@ async def instagram_disconnect(request: Request) -> Response:
     form = await request.form()
     if owner_id and _check_csrf(request, form):
         social.disconnect(kind, owner_id)
+        evidence.delete_owner(kind, owner_id)
         market.audit(user["id"], "instagram_disconnected", "social_account", None)
     return go("/app/instagram")
 
 
-@router.get("/app/ai", response_class=HTMLResponse)
-async def ai_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    plan = billing.current(kind, owner_id) if owner_id else None
-    question = request.query_params.get("q", "")[:500]
-    return render(request, "ai.html", answer=None, question=question, role=kind, plan=plan,
-                  llm_enabled=LLM().enabled,
-                  remaining=(plan["limits"]["ai_questions_per_day"]
-                             - billing.used(kind, owner_id, "ai_questions_per_day"))
-                  if plan else 0)
+def _verify_meta_signed_request(request: Request, form: dict[str, Any]) -> dict[str, Any] | None:
+    signed = str(form.get("signed_request", "")).strip()
+    if not signed or "." not in signed:
+        return None
+    encoded_sig, encoded_payload = signed.split(".", 1)
+    secret = _web().settings.meta_app_secret
+    if not secret:
+        return None
+    try:
+        signature = base64.urlsafe_b64decode(encoded_sig + "=" * (-len(encoded_sig) % 4))
+        payload_bytes = base64.urlsafe_b64decode(
+            encoded_payload + "=" * (-len(encoded_payload) % 4)
+        )
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    expected = hmac.new(secret.encode(), encoded_payload.encode(), hashlib.sha256).digest()
+    if not hmac.compare_digest(signature, expected):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
-@router.post("/app/ai")
-async def ai_ask(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
+@router.post("/api/meta/deauthorize")
+async def meta_deauthorize(request: Request) -> Response:
     form = await request.form()
-    kind, owner_id = _owner(user)
-    question = str(form.get("question", "")).strip()[:500]
-    plan = billing.current(kind, owner_id) if owner_id else None
-    if not _check_csrf(request, form) or not question:
-        return go("/app/ai")
-    if not owner_id:
-        return render(request, "ai.html", answer=None, question=question, role=kind,
-                      plan=plan, llm_enabled=LLM().enabled, remaining=0)
-    if not billing.consume(kind, owner_id, "ai_questions_per_day"):
-        return render(request, "ai.html", answer={
-            "answer": "You have reached today's question limit for your plan. "
-                      "Upgrade to continue, or come back tomorrow.",
-            "mode": "limit", "evidence": ""}, question=question, role=kind, plan=plan,
-            llm_enabled=LLM().enabled, remaining=0)
-    tools = Tools(evidence, market, kind, owner_id)
-    result = ask(question, kind, tools)
-    market.audit(user["id"], "ai_question", "ai", None, {"mode": result["mode"]})
-    return render(request, "ai.html", answer=result, question=question, role=kind, plan=plan,
-                  llm_enabled=LLM().enabled,
-                  remaining=plan["limits"]["ai_questions_per_day"]
-                  - billing.used(kind, owner_id, "ai_questions_per_day"))
+    payload = _verify_meta_signed_request(request, dict(form))
+    if payload is None:
+        return JSONResponse({"status": "invalid signed request"}, status_code=400)
+    ig_user_id = str(payload.get("user_id") or "")
+    account = social.account_by_ig_user_id(ig_user_id) if ig_user_id else None
+    if account:
+        social.mark_status(account["id"], "REVOKED")
+        social.disconnect(account["owner_type"], account["owner_id"])
+    return JSONResponse({"status": "ok"})
 
 
-@router.get("/app/matches", response_class=HTMLResponse)
-async def matches_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None or user["role"] != "brand":
-        return go("/login")
-    brand = market.brand_by_user(user["id"])
-    if brand is None:
-        return go("/app/brand/profile")
-    campaign = None
-    campaign_id = request.query_params.get("campaign")
-    if campaign_id and campaign_id.isdigit():
-        campaign = market.campaign(int(campaign_id))
-    matches = match_creators(market, evidence, brand, campaign)
-    return render(request, "matches.html", matches=matches, brand=brand, campaign=campaign,
-                  campaigns=market.campaigns_for_brand(brand["id"]))
-
-
-@router.get("/app/growth", response_class=HTMLResponse)
-async def growth_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    if not owner_id:
-        return go("/app/")
-    metrics = ("followers", "reach", "impressions", "profile_views")
-    series = {m: evidence.series(kind, owner_id, m, 180) for m in metrics}
-    changes = {m: evidence.change(kind, owner_id, m, 30) for m in metrics}
-    followers = [{"captured_at": p["captured_on"], "followers": p["value"]}
-                 for p in series["followers"]]
-    return render(request, "growth.html", series=series, changes=changes,
-                  coverage=evidence.coverage(kind, owner_id), kind=kind,
-                  audience=audience_report(evidence, kind, owner_id),
-                  content=content_report(evidence, kind, owner_id),
-                  advice=recommendations(evidence, kind, owner_id),
-                  graph=build_graph(followers, []))
-
-
-def subscription_context(kind: str, owner_id: int) -> dict[str, Any]:
-    options = {name: cfg for name, cfg in PLANS.items() if cfg["audience"] == kind}
-    mandate_plans: dict[str, bool] = {}
-    for name, cfg in options.items():
-        if cfg["price_inr"] > 0 and gateway.configured():
-            try:
-                mandate_plans[name] = bool(gateway.plan_id_for(name))
-            except gateway.GatewayError:
-                mandate_plans[name] = False
-    return {
-        "plan": billing.current(kind, owner_id) if owner_id else None,
-        "options": options,
-        "kind": kind,
-        "orders": billing.orders_for(kind, owner_id) if owner_id else [],
-        "gateway_ready": gateway.configured(),
-        "used": billing.used(kind, owner_id, "ai_questions_per_day") if owner_id else 0,
-        "mandate": billing.mandate(kind, owner_id) if owner_id else None,
-        "mandate_plans": mandate_plans,
-    }
-
-
-@router.get("/app/subscription", response_class=HTMLResponse)
-async def subscription_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    plan = billing.current(kind, owner_id) if owner_id else None
-    options = {name: cfg for name, cfg in PLANS.items() if cfg["audience"] == kind}
-    return render(request, "subscription.html", error="",
-                  **subscription_context(kind, owner_id))
-
-
-@router.post("/app/subscription")
-async def subscription_change(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
+@router.post("/api/meta/data-deletion")
+async def meta_data_deletion(request: Request) -> Response:
     form = await request.form()
-    kind, owner_id = _owner(user)
-    plan_name = str(form.get("plan", ""))
-    if owner_id and _check_csrf(request, form):
-        try:
-            billing.assign(kind, owner_id, plan_name)
-            market.audit(user["id"], "plan_changed", "subscription", owner_id, {"plan": plan_name})
-        except ValueError:
-            pass
-    return go("/app/subscription")
+    payload = _verify_meta_signed_request(request, dict(form))
+    if payload is None:
+        return JSONResponse({"status": "invalid signed request"}, status_code=400)
+    ig_user_id = str(payload.get("user_id") or "")
+    account = social.account_by_ig_user_id(ig_user_id) if ig_user_id else None
+    if account:
+        evidence.delete_owner(account["owner_type"], account["owner_id"])
+        social.disconnect(account["owner_type"], account["owner_id"])
+    confirmation = secrets.token_urlsafe(18)
+    return JSONResponse({
+        "url": f"/privacy/data-deletion/{confirmation}",
+        "confirmation_code": confirmation,
+    })
 
 
 @router.get("/app/competitors", response_class=HTMLResponse)
@@ -1720,9 +1695,9 @@ async def competitors_add(request: Request) -> Response:
                         if exc.auth_failed:
                             social.mark_sync(account["id"], "FAILED", exc.reconnect_hint)
                             social.mark_status(account["id"], "REVOKED")
-                    except Exception as exc:
+                    except Exception:  # noqa: BLE001 - never persist exception details
                         competitors.record_attempt(
-                            competitor["id"], f"@{username}: {type(exc).__name__}: {exc}")
+                            competitor["id"], f"@{username}: unexpected sync error")
             market.audit(user["id"], "competitor_added", "competitor", None,
                          {"username": username})
     return go("/app/competitors")

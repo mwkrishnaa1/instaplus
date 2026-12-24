@@ -1,20 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
+import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from app.instagram import InstagramError, _request
 from app.providers.errors import (
     AuthFailure,
     LoginScopeLimited,
     ProviderNotConfigured,
+    UpstreamFailure,
 )
 from app.providers.instagram_login import InstagramLoginProvider
-from app.tokens import TokenStore
+from app.social import MissingEncryptionKey
+from app.tokens import TokenStore, migrate_plaintext_token_store
 
 ME = {
     "id": "17841400000000000",
@@ -66,12 +74,18 @@ def graph_handler(request: httpx.Request) -> httpx.Response:
 
 class LoginProviderTest(unittest.TestCase):
     def setUp(self) -> None:
+        self._old_meta_key = os.environ.get("META_TOKEN_ENCRYPTION_KEY")
+        os.environ["META_TOKEN_ENCRYPTION_KEY"] = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
         self.tmp = tempfile.TemporaryDirectory()
         self.store = TokenStore(Path(self.tmp.name) / "tokens.db")
 
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+        if self._old_meta_key is None:
+            os.environ.pop("META_TOKEN_ENCRYPTION_KEY", None)
+        else:
+            os.environ["META_TOKEN_ENCRYPTION_KEY"] = self._old_meta_key
 
     def make(self, handler=graph_handler, token: str = "env-token") -> InstagramLoginProvider:
         return InstagramLoginProvider(
@@ -140,6 +154,369 @@ class LoginProviderTest(unittest.TestCase):
         self.assertEqual(record["username"], "studio.acme")
         self.assertIsNotNone(record["expires_at"])
 
+    def test_token_is_encrypted_at_rest(self) -> None:
+        self.store.save("super-secret-token", "1789", "studio.acme", 3600)
+        self.assertEqual(
+            self.store.get()["access_token"],
+            "super-secret-token",
+        )
+        with sqlite3.connect(self.store._path) as db:
+            raw = db.execute(
+                "SELECT access_token FROM instagram_login WHERE id=1"
+            ).fetchone()[0]
+        self.assertNotIn("super-secret-token", raw)
+
+    def test_token_storage_fails_without_encryption_key(self) -> None:
+        with patch.dict(os.environ, {
+            "META_TOKEN_ENCRYPTION_KEY": "",
+            "TOKEN_ENCRYPTION_KEY": "",
+        }), self.assertRaises(MissingEncryptionKey):
+            self.store.save("sensitive-token", "1789", "studio.acme", 3600)
+        self.assertIsNone(self.store.get())
+
+    def test_invalid_encrypted_token_does_not_fall_back_to_ciphertext(self) -> None:
+        self.store.save("sensitive-token", "1789", "studio.acme", 3600)
+        with (
+            patch.dict(os.environ, {"META_TOKEN_ENCRYPTION_KEY": "different-key"}),
+            self.assertRaisesRegex(ValueError, "could not be decrypted"),
+        ):
+            self.store.get()
+
+    def test_legacy_plaintext_token_is_rejected_without_migration(self) -> None:
+        with sqlite3.connect(self.store._path) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO instagram_login"
+                "(id, access_token, user_id, username, obtained_at, expires_at)"
+                " VALUES(1, 'legacy-secret', '1789', 'studio.acme', 1, NULL)"
+            )
+        with self.assertRaisesRegex(ValueError, "approved encrypted-token migration"):
+            self.store.get()
+
+    def test_legacy_plaintext_token_migration_is_repeat_safe_and_encrypted(self) -> None:
+        path = Path(self.tmp.name) / "instagram_login.db"
+        backup = Path(self.tmp.name) / "instagram_login.backup.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TABLE instagram_login ("
+                "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                "expires_at INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO instagram_login"
+                "(id, access_token, user_id, username, obtained_at, expires_at)"
+                " VALUES(1, 'legacy-migration-secret', '1789', 'studio.acme', 1, NULL)"
+            )
+
+        def fake_age(args, **kwargs):
+            output = Path(args[args.index("--output") + 1])
+            output.write_bytes(b"encrypted-age-backup")
+
+        with (
+            patch("app.tokens.shutil.which", return_value="/usr/bin/age"),
+            patch("app.tokens.subprocess.run", side_effect=fake_age),
+            patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": "age-test-recipient",
+            }),
+        ):
+            report = migrate_plaintext_token_store(path, backup)
+        self.assertEqual(report["migrated_plaintext"], 1)
+        encrypted = backup.with_name(backup.name + ".age")
+        self.assertTrue(encrypted.is_file())
+        self.assertTrue(encrypted.with_name(encrypted.name + ".json").is_file())
+        self.assertNotEqual(encrypted.read_bytes(), b"legacy-migration-secret")
+        migrated = TokenStore(path)
+        try:
+            self.assertEqual(
+                migrated.get()["access_token"],
+                "legacy-migration-secret",
+            )
+        finally:
+            migrated.close()
+
+        with (
+            patch("app.tokens.shutil.which", return_value="/usr/bin/age"),
+            patch("app.tokens.subprocess.run", side_effect=fake_age),
+            patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": "age-test-recipient",
+            }),
+        ):
+            repeat = migrate_plaintext_token_store(
+                path,
+                Path(self.tmp.name) / "instagram_login.repeat.sqlite",
+            )
+        self.assertEqual(repeat["migrated_plaintext"], 0)
+        self.assertEqual(repeat["verified_encrypted"], 1)
+
+    def test_legacy_plaintext_token_migration_rolls_back_all_rows_on_verify_failure(self) -> None:
+        path = Path(self.tmp.name) / "instagram_login.db"
+        backup = Path(self.tmp.name) / "rollback.backup.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TABLE instagram_login ("
+                "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                "expires_at INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO instagram_login"
+                "(id, access_token, user_id, username, obtained_at, expires_at)"
+                " VALUES(1, 'rollback-token', '1789', 'studio.acme', 1, NULL)"
+            )
+
+        def fake_encrypt(value):
+            if value == "legacy-token-migration-key-validation":
+                return "gAAAAA-validation"
+            return "gAAAAA-encrypted"
+
+        def fake_age(args, **kwargs):
+            output = Path(args[args.index("--output") + 1])
+            output.write_bytes(b"encrypted-age-backup")
+
+        with (
+            patch("app.tokens.shutil.which", return_value="/usr/bin/age"),
+            patch("app.tokens.subprocess.run", side_effect=fake_age),
+            patch("app.tokens.encrypt", side_effect=fake_encrypt),
+            patch("app.tokens.decrypt", side_effect=lambda value: "different-token"),
+            patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": "age-test-recipient",
+            }),
+            self.assertRaisesRegex(
+                RuntimeError, "encrypted token verification failed"
+            ),
+        ):
+            migrate_plaintext_token_store(path, backup)
+        with sqlite3.connect(path) as db:
+            value = db.execute(
+                "SELECT access_token FROM instagram_login WHERE id=1"
+            ).fetchone()[0]
+        self.assertEqual(value, "rollback-token")
+
+    def test_age_recovery_success_uses_recovered_sqlite_inside_temp_directory(self) -> None:
+        path = Path(self.tmp.name) / "instagram_login.db"
+        backup = Path(self.tmp.name) / "instagram_login.backup.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TABLE instagram_login ("
+                "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                "expires_at INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO instagram_login"
+                "(id, access_token, user_id, username, obtained_at, expires_at)"
+                " VALUES(1, 'legacy-secret', '1789', 'studio.acme', 1, NULL)"
+            )
+
+        def fake_age(args, **kwargs):
+            output = Path(args[args.index("--output") + 1])
+            if "--decrypt" in args:
+                with sqlite3.connect(output) as recovered:
+                    recovered.execute(
+                        "CREATE TABLE instagram_login ("
+                        "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                        "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                        "expires_at INTEGER)"
+                    )
+                    recovered.execute(
+                        "INSERT INTO instagram_login"
+                        "(id, access_token, user_id, username, obtained_at, expires_at)"
+                        " VALUES(1, 'legacy-secret', '1789', 'studio.acme', 1, NULL)"
+                    )
+            else:
+                output.write_bytes(b"encrypted-age-backup")
+
+        with (
+            patch("app.tokens.shutil.which", return_value="/usr/bin/age"),
+            patch("app.tokens.subprocess.run", side_effect=fake_age),
+            patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": "age-test-recipient",
+                "LEGACY_TOKEN_BACKUP_AGE_IDENTITY": "age-test-identity",
+            }),
+        ):
+            report = migrate_plaintext_token_store(path, backup)
+        self.assertEqual(report["migrated_plaintext"], 1)
+        self.assertTrue(backup.with_name(backup.name + ".age").is_file())
+
+    def test_age_recovery_invalid_identity_removes_partial_outputs(self) -> None:
+        path = Path(self.tmp.name) / "instagram_login.db"
+        backup = Path(self.tmp.name) / "invalid.backup.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TABLE instagram_login ("
+                "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                "expires_at INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO instagram_login"
+                "(id, access_token, user_id, username, obtained_at, expires_at)"
+                " VALUES(1, 'legacy-secret', '1789', 'studio.acme', 1, NULL)"
+            )
+
+        def fake_age(args, **kwargs):
+            output = Path(args[args.index("--output") + 1])
+            if "--decrypt" in args:
+                raise subprocess.CalledProcessError(1, args)
+            output.write_bytes(b"encrypted-age-backup")
+
+        encrypted = backup.with_name(backup.name + ".age")
+        manifest = encrypted.with_name(encrypted.name + ".json")
+        with (
+            patch("app.tokens.shutil.which", return_value="/usr/bin/age"),
+            patch("app.tokens.subprocess.run", side_effect=fake_age),
+            patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": "age-test-recipient",
+                "LEGACY_TOKEN_BACKUP_AGE_IDENTITY": "invalid-test-identity",
+            }),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            migrate_plaintext_token_store(path, backup)
+        self.assertFalse(encrypted.exists())
+        self.assertFalse(manifest.exists())
+
+    def test_age_recovery_corrupted_backup_removes_outputs(self) -> None:
+        path = Path(self.tmp.name) / "instagram_login.db"
+        backup = Path(self.tmp.name) / "corrupt.backup.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TABLE instagram_login ("
+                "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                "expires_at INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO instagram_login"
+                "(id, access_token, user_id, username, obtained_at, expires_at)"
+                " VALUES(1, 'legacy-secret', '1789', 'studio.acme', 1, NULL)"
+            )
+
+        def fake_age(args, **kwargs):
+            output = Path(args[args.index("--output") + 1])
+            if "--decrypt" in args:
+                output.write_bytes(b"not-a-sqlite-database")
+            else:
+                output.write_bytes(b"encrypted-age-backup")
+
+        encrypted = backup.with_name(backup.name + ".age")
+        manifest = encrypted.with_name(encrypted.name + ".json")
+        with (
+            patch("app.tokens.shutil.which", return_value="/usr/bin/age"),
+            patch("app.tokens.subprocess.run", side_effect=fake_age),
+            patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": "age-test-recipient",
+                "LEGACY_TOKEN_BACKUP_AGE_IDENTITY": "age-test-identity",
+            }),
+            self.assertRaises(RuntimeError),
+        ):
+            migrate_plaintext_token_store(path, backup)
+        self.assertFalse(encrypted.exists())
+        self.assertFalse(manifest.exists())
+
+    def test_temporary_plaintext_backup_cleanup_on_success_and_failure(self) -> None:
+        parent = Path(self.tmp.name)
+        before = set(parent.glob(".isg-token-migration-*"))
+        path = parent / "instagram_login.db"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TABLE instagram_login ("
+                "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                "expires_at INTEGER)"
+            )
+        def fake_age(args, **kwargs):
+            output = Path(args[args.index("--output") + 1])
+            output.write_bytes(b"encrypted-age-backup")
+
+        with (
+            patch("app.tokens.shutil.which", return_value="/usr/bin/age"),
+            patch("app.tokens.subprocess.run", side_effect=fake_age),
+            patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": "age-test-recipient",
+            }),
+        ):
+            migrate_plaintext_token_store(
+                path,
+                parent / "cleanup.backup.sqlite",
+            )
+        after = set(parent.glob(".isg-token-migration-*"))
+        self.assertEqual(after, before)
+
+    def test_real_age_recovery_is_not_claimed_unless_installed(self) -> None:
+        age = shutil.which("age")
+        age_keygen = shutil.which("age-keygen")
+        if not age or not age_keygen:
+            self.skipTest("real age/age-keygen executable is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            identity = root / "identity.txt"
+            subprocess.run(
+                [age_keygen, "-o", str(identity)],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            recipient_result = subprocess.run(
+                [age_keygen, "-y", str(identity)],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            recipient = recipient_result.stdout.strip()
+            path = root / "instagram_login.db"
+            backup = root / "real.backup.sqlite"
+            with sqlite3.connect(path) as db:
+                db.execute(
+                    "CREATE TABLE instagram_login ("
+                    "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                    "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                    "expires_at INTEGER)"
+                )
+                db.execute(
+                    "INSERT INTO instagram_login"
+                    "(id, access_token, user_id, username, obtained_at, expires_at)"
+                    " VALUES(1, 'legacy-secret', '1789', 'studio.acme', 1, NULL)"
+                )
+            with patch.dict(os.environ, {
+                "LEGACY_TOKEN_BACKUP_AGE_RECIPIENT": recipient,
+                "LEGACY_TOKEN_BACKUP_AGE_IDENTITY": str(identity),
+            }):
+                report = migrate_plaintext_token_store(path, backup)
+            self.assertEqual(report["migrated_plaintext"], 1)
+            encrypted = backup.with_name(backup.name + ".age")
+            self.assertTrue(encrypted.is_file())
+
+    def test_legacy_plaintext_token_migration_requires_key_and_preserves_source(self) -> None:
+        path = Path(self.tmp.name) / "instagram_login.db"
+        backup = Path(self.tmp.name) / "instagram_login.backup.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TABLE instagram_login ("
+                "id INTEGER PRIMARY KEY CHECK (id=1), access_token TEXT NOT NULL,"
+                "user_id TEXT, username TEXT, obtained_at INTEGER NOT NULL,"
+                "expires_at INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO instagram_login"
+                "(id, access_token, user_id, username, obtained_at, expires_at)"
+                " VALUES(1, 'legacy-secret', '1789', 'studio.acme', 1, NULL)"
+            )
+
+        with patch.dict(os.environ, {
+            "META_TOKEN_ENCRYPTION_KEY": "",
+            "TOKEN_ENCRYPTION_KEY": "",
+        }), self.assertRaises(MissingEncryptionKey):
+            migrate_plaintext_token_store(path, backup)
+
+        with sqlite3.connect(path) as db:
+            value = db.execute(
+                "SELECT access_token FROM instagram_login WHERE id=1"
+            ).fetchone()[0]
+        self.assertEqual(value, "legacy-secret")
+
     def test_refresh_updates_token(self) -> None:
         provider = self.make()
         self.store.save("old-token", "1789", "studio.acme", 3600)
@@ -162,6 +539,64 @@ class LoginProviderTest(unittest.TestCase):
         self.assertFalse(provider.can_authorize)
         with self.assertRaises(ProviderNotConfigured):
             provider.authorize_url("state")
+
+    def test_http_error_reconnect_hint_and_payload_are_redacted(self) -> None:
+        def transport(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "secret-marker access_token=secret-token",
+                        "code": 100,
+                    }
+                },
+            )
+
+        with self.assertRaises(InstagramError) as ctx:
+            _request(
+                httpx.Client(transport=httpx.MockTransport(transport)),
+                "GET",
+                "https://graph.instagram.com/secret-marker",
+                params={"access_token": "secret-token"},
+                attempts=1,
+            )
+        hint = ctx.exception.reconnect_hint
+        rendered = str(ctx.exception) + hint
+        self.assertNotIn("secret-marker", rendered)
+        self.assertNotIn("secret-token", rendered)
+        self.assertNotIn("graph.instagram.com", rendered)
+        self.assertEqual(
+            hint,
+            "Instagram could not complete the upstream request.",
+        )
+
+    def test_http_exception_does_not_leak_request_secrets(self) -> None:
+        secret_marker = "authorization-code=secret-code&access_token=secret-token"
+
+        def transport(request: httpx.Request):
+            raise httpx.ConnectError(
+                secret_marker,
+                request=request,
+            )
+
+        provider = InstagramLoginProvider(
+            "app-id",
+            "app-secret",
+            "env-token",
+            "https://graph.instagram.com",
+            "https://api.instagram.com",
+            "v23.0",
+            "https://example.test/cb",
+            self.store,
+            5.0,
+            transport=httpx.MockTransport(transport),
+        )
+        with self.assertRaises(UpstreamFailure) as ctx:
+            asyncio.run(provider.fetch_me())
+        rendered = str(ctx.exception)
+        self.assertNotIn("secret-code", rendered)
+        self.assertNotIn("secret-token", rendered)
+        self.assertEqual(rendered, "Unable to retrieve profile.")
 
 
 if __name__ == "__main__":
