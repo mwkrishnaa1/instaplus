@@ -27,9 +27,9 @@ from .evidence import EvidenceStore
 from .insights import audience_report, content_report, recommendations
 from .instagram import (
     InstagramError,
+    assigned_instagram_accounts,
     authorize_url,
     exchange_code,
-    long_lived_token,
     refresh_token,
     sync_account,
 )
@@ -653,11 +653,15 @@ async def deliverable_approve(request: Request, deliverable_id: int) -> Response
     user = current_user(request)
     if user is None or user["role"] != "brand":
         return go("/login")
+    deliverable = market.deliverable(deliverable_id)
+    brand = market.brand_by_user(user["id"])
+    if deliverable is None or brand is None or int(deliverable["brand_id"]) != int(brand["id"]):
+        return go("/app/")
     form = await request.form()
     if _check_csrf(request, form):
         market.approve_deliverable(deliverable_id)
         market.audit(user["id"], "deliverable_approved", "deliverable", deliverable_id)
-    return go(str(form.get("next") or "/app/"))
+    return go(f"/app/collaborations/{deliverable['collaboration_id']}")
 
 
 @router.post("/app/collaborations/{collab_id}/payment")
@@ -689,6 +693,10 @@ async def attribution_set(request: Request, collab_id: int) -> Response:
     user = current_user(request)
     if user is None or user["role"] != "brand":
         return go("/login")
+    collab = market.collaboration(collab_id)
+    brand = market.brand_by_user(user["id"])
+    if collab is None or brand is None or int(collab["brand_id"]) != int(brand["id"]):
+        return go("/app/")
     form = await request.form()
     if _check_csrf(request, form):
         try:
@@ -839,6 +847,20 @@ def _profile_ready(user: Any) -> bool:
     return bool(owner_id)
 
 
+def enqueue_account_sync(account_id: int, source: str = "manual") -> bool:
+    """Persist a tenant-owned sync request and wake the background worker."""
+    bucket = int(time.time() // 15)
+    queued = jobs.enqueue(
+        "sync_account", f"{source}-sync:{int(account_id)}:{bucket}",
+        {"account_id": int(account_id)},
+    )
+    if queued:
+        social.mark_queued(int(account_id))
+        if scheduler is not None:
+            scheduler.wake()
+    return queued
+
+
 def sync_one(account: dict[str, Any], client: Any = None) -> dict[str, Any]:
     """Sync one connected account, refreshing an expired token when possible."""
     import httpx
@@ -848,23 +870,15 @@ def sync_one(account: dict[str, Any], client: Any = None) -> dict[str, Any]:
     media_count = 0
     with (httpx.Client(timeout=30) if client is None else _nullcontext(client)) as active_client:
         token = social.token(account["id"])
-        if token is None and web.settings.meta_app_secret:
-            stale = social.token(account["id"], allow_expired=True)
-            if stale:
-                try:
-                    body = refresh_token(active_client, stale)
-                    token = body["access_token"]
-                    social.replace_token(account["id"], token,
-                                         int(time.time()) + int(body.get("expires_in", 0) or 0)
-                                         or None)
-                except InstagramError:
-                    token = None
+        # Unified Login returns a Business Integration System User token.
+        # Do not send it through the legacy Instagram Login refresh endpoint;
+        # when Meta marks it expired, require a fresh Unified Login grant.
         if token is None:
             social.mark_sync(account["id"], "FAILED", "token expired or revoked")
             social.finish_sync(log_id, "FAILED", "token expired or revoked")
             raise InstagramError("token expired or revoked")
         try:
-            result = sync_account(active_client, token, evidence, account["owner_type"], account["owner_id"])
+            result = sync_account(active_client, token, evidence, account["owner_type"], account["owner_id"], str(account["ig_user_id"]))
         except InstagramError as exc:
             social.mark_sync(account["id"], "FAILED", exc.reconnect_hint)
             social.finish_sync(log_id, "FAILED", exc.reconnect_hint)
@@ -1460,9 +1474,11 @@ async def instagram_page(request: Request) -> Response:
     sync_history = social.sync_history(account["id"]) if account else []
     media = evidence.media(kind, owner_id, 25) if owner_id else []
     return render(request, "instagram.html", account=account,
-                  configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret),
+                  configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret and web.settings.meta_login_config_id),
                   coverage=evidence.coverage(kind, owner_id) if owner_id else {},
                   media=media, token_status=token_status, sync_history=sync_history,
+                  profile_metrics={name: (evidence.latest(kind, owner_id, name) or {}).get("value")
+                                   for name in ("followers", "following", "media_count")},
                   profile_ready=bool(owner_id), error="")
 
 
@@ -1475,11 +1491,11 @@ async def instagram_connect(request: Request) -> Response:
     if not owner_id:
         return go("/app/instagram")
     web = _web()
-    if not (web.settings.meta_app_id and web.settings.meta_app_secret):
+    if not (web.settings.meta_app_id and web.settings.meta_app_secret and web.settings.meta_login_config_id):
         return render(request, "instagram.html", account=None, configured=False,
                       coverage={}, profile_ready=True,
                       error="Instagram is not configured on this deployment. "
-                            "META_APP_ID and META_APP_SECRET are missing.")
+                            "META_APP_ID, META_APP_SECRET or META_LOGIN_CONFIG_ID is missing.")
     if key_is_default():
         return render(request, "instagram.html", account=None, configured=False,
                       coverage={}, profile_ready=True,
@@ -1491,7 +1507,7 @@ async def instagram_connect(request: Request) -> Response:
         return render(request, "instagram.html", account=None, configured=True,
                       coverage={}, profile_ready=True,
                       error="META_REDIRECT_URI must be an approved HTTPS URL or local HTTP URL.")
-    return RedirectResponse(authorize_url(web.settings.meta_app_id, redirect_uri, state),
+    return RedirectResponse(authorize_url(web.settings.meta_app_id, redirect_uri, state, web.settings.meta_login_config_id),
                             status_code=303)
 
 
@@ -1518,28 +1534,43 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
     web = _web()
     redirect_uri = web.settings.meta_redirect_uri or str(request.url_for("instagram_callback"))
     import httpx
+    phase = "token_exchange"
     try:
         with httpx.Client(timeout=30) as client:
             token_body = exchange_code(client, web.settings.meta_app_id,
                                        web.settings.meta_app_secret,
                                        redirect_uri, code)
-            short = token_body["access_token"]
-            try:
-                long_body = long_lived_token(client, web.settings.meta_app_secret, short)
-                token, expires_in = long_body["access_token"], long_body.get("expires_in")
-            except InstagramError:
-                token, expires_in = short, None
-            result = sync_account(client, token, evidence, pending["owner_type"],
-                                  pending["owner_id"])
-            profile = result.get("profile", {})
+            token = token_body["access_token"]
+            phase = "assigned_instagram_accounts"
+            assigned = assigned_instagram_accounts(client, token)
+            if not assigned:
+                raise InstagramError("No Instagram account was shared in the Meta login configuration")
+            if len(assigned) != 1:
+                raise InstagramError("More than one Instagram account was shared; configure exactly one account for this workspace connection")
+            selected = assigned[0]
+            instagram_id = str(selected.get("id") or "")
+            if not instagram_id:
+                raise InstagramError("Meta returned an assigned Instagram account without an ID")
             account = social.connect(
-                pending["owner_type"], pending["owner_id"],
-                str(profile.get("user_id") or token_body.get("user_id", "")),
-                str(profile.get("username", "")), str(profile.get("account_type", "PROFESSIONAL")),
-                token, "instagram_business_basic,instagram_business_manage_insights",
-                int(time.time()) + int(expires_in) if expires_in else None)
-            social.mark_sync(account["id"], "OK")
-    except (InstagramError, KeyError, httpx.HTTPError):
+                pending["owner_type"], pending["owner_id"], instagram_id,
+                str(selected.get("username") or ""), "PROFESSIONAL", token,
+                "instagram_basic,instagram_manage_insights", None)
+            # Profile, media and insights are fetched by the durable worker so a
+            # slow Meta API cannot hold the OAuth callback open.
+            enqueue_account_sync(account["id"], source="oauth")
+    except (InstagramError, KeyError, httpx.HTTPError) as exc:
+        payload = getattr(exc, "payload", None)
+        meta_error = payload.get("error", {}) if isinstance(payload, dict) else {}
+        log.warning(
+            "Instagram OAuth callback failed phase=%s type=%s status=%s code=%s subcode=%s meta_type=%s meta_message=%s",
+            phase,
+            type(exc).__name__,
+            getattr(exc, "status", None),
+            getattr(exc, "code", None),
+            meta_error.get("error_subcode") if isinstance(meta_error, dict) else None,
+            meta_error.get("type") if isinstance(meta_error, dict) else None,
+            str(meta_error.get("message", ""))[:300] if isinstance(meta_error, dict) else "",
+        )
         return render(request, "instagram.html", account=None, configured=True, coverage={},
                       profile_ready=True,
                       error="Connection failed. Verify the Meta configuration and account permissions.")
@@ -1557,21 +1588,9 @@ async def instagram_sync(request: Request) -> Response:
     account = social.account(kind, owner_id) if owner_id else None
     if account is None or not _check_csrf(request, form):
         return go("/app/instagram")
-    try:
-        result = sync_one(account)
-        market.audit(user["id"], "instagram_synced", "social_account", account["id"],
-                     {"metrics": result["metrics"]})
-    except InstagramError as exc:
-        hint = (
-            "Instagram rate limit reached; try again later."
-            if exc.rate_limited
-            else exc.reconnect_hint
-        )
-        return render(request, "instagram.html", account=social.account(kind, owner_id),
-                      configured=True, coverage=evidence.coverage(kind, owner_id),
-                      media=evidence.media(kind, owner_id, 25),
-                      sync_history=social.sync_history(account["id"]),
-                      profile_ready=True, error=f"Sync failed: {hint}")
+    queued = enqueue_account_sync(account["id"], source="manual")
+    if queued:
+        market.audit(user["id"], "instagram_sync_queued", "social_account", account["id"])
     return go("/app/instagram")
 
 
@@ -1618,10 +1637,10 @@ async def meta_deauthorize(request: Request) -> Response:
     if payload is None:
         return JSONResponse({"status": "invalid signed request"}, status_code=400)
     ig_user_id = str(payload.get("user_id") or "")
-    account = social.account_by_ig_user_id(ig_user_id) if ig_user_id else None
-    if account:
-        social.mark_status(account["id"], "REVOKED")
-        social.disconnect(account["owner_type"], account["owner_id"])
+    matches = social.accounts_by_ig_user_id(ig_user_id) if ig_user_id else []
+    for account in matches:
+        social.revoke_account(account["id"])
+        evidence.delete_owner(account["owner_type"], account["owner_id"])
     return JSONResponse({"status": "ok"})
 
 
@@ -1632,10 +1651,10 @@ async def meta_data_deletion(request: Request) -> Response:
     if payload is None:
         return JSONResponse({"status": "invalid signed request"}, status_code=400)
     ig_user_id = str(payload.get("user_id") or "")
-    account = social.account_by_ig_user_id(ig_user_id) if ig_user_id else None
-    if account:
+    matches = social.accounts_by_ig_user_id(ig_user_id) if ig_user_id else []
+    for account in matches:
         evidence.delete_owner(account["owner_type"], account["owner_id"])
-        social.disconnect(account["owner_type"], account["owner_id"])
+        social.delete_account(account["id"])
     confirmation = secrets.token_urlsafe(18)
     return JSONResponse({
         "url": f"/privacy/data-deletion/{confirmation}",

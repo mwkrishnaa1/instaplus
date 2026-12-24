@@ -6,10 +6,11 @@ from urllib.parse import urlencode
 
 import httpx
 
-GRAPH = "https://graph.instagram.com"
-AUTHORIZE = "https://www.instagram.com/oauth/authorize"
-TOKEN_URL = "https://api.instagram.com/oauth/access_token"
-SCOPES = ("instagram_business_basic", "instagram_business_manage_insights")
+GRAPH = "https://graph.facebook.com"
+GRAPH_VERSION = "v27.0"
+AUTHORIZE = "https://www.facebook.com/dialog/oauth"
+TOKEN_URL = f"{GRAPH}/{GRAPH_VERSION}/oauth/access_token"
+SCOPES = ("instagram_basic", "instagram_manage_insights")
 RATE_LIMIT_CODES = {4, 17, 32, 613, 80004}
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 MAX_PAGES = 10
@@ -44,14 +45,13 @@ class InstagramError(RuntimeError):
 
 
 def authorize_url(app_id: str, redirect_uri: str, state: str,
-                  scopes: tuple[str, ...] = SCOPES) -> str:
-    query = urlencode({
-        "client_id": app_id,
-        "redirect_uri": redirect_uri,
-        "response_type": "code",
-        "scope": ",".join(scopes),
-        "state": state,
-    })
+                  config_id: str, scopes: tuple[str, ...] = SCOPES) -> str:
+    """Build Meta's configuration-based Unified Login URL."""
+    if not config_id.strip():
+        raise ValueError("META_LOGIN_CONFIG_ID is required for Unified Login")
+    query = urlencode({"client_id": app_id, "config_id": config_id,
+        "redirect_uri": redirect_uri, "response_type": "code", "state": state,
+        "display": "popup", "override_default_response_type": "true", "prompt": "login"})
     return f"{AUTHORIZE}?{query}"
 
 
@@ -108,33 +108,23 @@ def _request(client: Any, method: str, url: str, *, params: dict | None = None,
 
 def exchange_code(client: Any, app_id: str, app_secret: str,
                   redirect_uri: str, code: str) -> dict[str, Any]:
-    body = _request(client, "POST", TOKEN_URL, data={
-        "client_id": app_id,
-        "client_secret": app_secret,
-        "grant_type": "authorization_code",
-        "redirect_uri": redirect_uri,
-        "code": code,
-    })
-    if "access_token" not in body:
+    body = _request(client, "GET", TOKEN_URL, params={"client_id": app_id,
+        "client_secret": app_secret, "redirect_uri": redirect_uri, "code": code})
+    if not body.get("access_token"):
         raise InstagramError("code exchange failed", 200, body)
     return body
 
 
-def long_lived_token(client: Any, app_secret: str, token: str) -> dict[str, Any]:
-    body = _request(client, "GET", f"{GRAPH}/access_token", params={
-        "grant_type": "ig_exchange_token",
-        "client_secret": app_secret,
-    }, headers={"Authorization": f"Bearer {token}"})
-    if "access_token" not in body:
-        raise InstagramError("long-lived exchange failed", 200, body)
-    return body
+def assigned_instagram_accounts(client: Any, token: str) -> list[dict[str, Any]]:
+    body = api_get(client, "me/assigned_instagram_accounts", token, {"fields": "id,username"})
+    return [item for item in body.get("data", []) if isinstance(item, dict)]
 
 
 def refresh_token(client: Any, token: str) -> dict[str, Any]:
-    """Refresh a long-lived token (valid for tokens older than 24 hours)."""
-    body = _request(client, "GET", f"{GRAPH}/refresh_access_token", params={
-        "grant_type": "ig_refresh_token",
-    }, headers={"Authorization": f"Bearer {token}"})
+    """Compatibility refresh for previously stored Instagram Login tokens."""
+    body = _request(client, "GET", "https://graph.instagram.com/refresh_access_token",
+        params={"grant_type": "ig_refresh_token"},
+        headers={"Authorization": f"Bearer {token}"})
     if "access_token" not in body:
         raise InstagramError("refresh failed", 200, body)
     return body
@@ -144,21 +134,21 @@ def api_get(client: Any, path: str, token: str, params: dict[str, Any] | None = 
     return _request(
         client,
         "GET",
-        f"{GRAPH}/{path.lstrip('/')}",
+        f"{GRAPH}/{GRAPH_VERSION}/{path.lstrip('/')}",
         params=params,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
     )
 
 
-def fetch_profile(client: Any, token: str) -> dict[str, Any]:
-    return api_get(client, "me", token,
-                   {"fields": "user_id,username,name,account_type,followers_count,"
-                              "follows_count,media_count,profile_picture_url,biography,website"})
+def fetch_profile(client: Any, token: str, account_id: str) -> dict[str, Any]:
+    profile = api_get(client, account_id, token, {"fields": "id,username,name,followers_count,follows_count,media_count,profile_picture_url,biography,website"})
+    profile.setdefault("user_id", profile.get("id", account_id))
+    return profile
 
 
-def fetch_media(client: Any, token: str, limit: int = 25,
+def fetch_media(client: Any, token: str, account_id: str, limit: int = 25,
                 max_pages: int = MAX_PAGES) -> list[dict[str, Any]]:
-    body = api_get(client, "me/media", token, {
+    body = api_get(client, f"{account_id}/media", token, {
         "fields": "id,caption,media_type,media_product_type,media_url,thumbnail_url,"
                   "permalink,timestamp,like_count,comments_count,"
                   "children{id,media_type,media_url,thumbnail_url}",
@@ -180,9 +170,9 @@ def fetch_media(client: Any, token: str, limit: int = 25,
     return items
 
 
-def fetch_insights(client: Any, token: str, metrics: tuple[str, ...] = (
+def fetch_insights(client: Any, token: str, account_id: str, metrics: tuple[str, ...] = (
         "reach", "impressions", "profile_views")) -> dict[str, Any]:
-    body = api_get(client, "me/insights", token, {"metric": ",".join(metrics), "period": "day"})
+    body = api_get(client, f"{account_id}/insights", token, {"metric": ",".join(metrics), "period": "day"})
     values: dict[str, Any] = {}
     for item in body.get("data", []):
         points = item.get("values") or []
@@ -204,13 +194,13 @@ def fetch_media_insights(client: Any, token: str, media_id: str,
     return values
 
 
-def fetch_audience(client: Any, token: str) -> dict[str, Any]:
+def fetch_audience(client: Any, token: str, account_id: str) -> dict[str, Any]:
     """Audience demographics, only where Meta returns them for this account."""
     available: dict[str, Any] = {}
     for metric, key in (("audience_city", "cities"), ("audience_country", "countries"),
                         ("audience_gender_age", "gender_age")):
         try:
-            body = api_get(client, "me/insights", token, {"metric": metric, "period": "lifetime"})
+            body = api_get(client, f"{account_id}/insights", token, {"metric": metric, "period": "lifetime"})
         except InstagramError as exc:
             if exc.rate_limited:
                 raise
@@ -223,19 +213,19 @@ def fetch_audience(client: Any, token: str) -> dict[str, Any]:
 
 
 def sync_account(client: Any, token: str, evidence: Any, owner_type: str, owner_id: int,
-                 captured_at: int | None = None) -> dict[str, Any]:
+                 account_id: str, captured_at: int | None = None) -> dict[str, Any]:
     """Pull authorised data and store it with an API_VERIFIED label."""
     stamp = captured_at or int(time.time())
-    profile = fetch_profile(client, token)
-    media = fetch_media(client, token)
+    profile = fetch_profile(client, token, account_id)
+    media = fetch_media(client, token, account_id)
     try:
-        insights = fetch_insights(client, token)
+        insights = fetch_insights(client, token, account_id)
     except InstagramError as exc:
         if exc.rate_limited:
             raise
         insights = {}
     try:
-        audience = fetch_audience(client, token)
+        audience = fetch_audience(client, token, account_id)
     except InstagramError as exc:
         if exc.rate_limited:
             raise

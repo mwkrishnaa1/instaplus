@@ -6,16 +6,24 @@
     <span class="m-kicker">Privacy</span>
     <h1>{{ page_heading }}</h1>
     <p class="info-updated">Updated {{ page_updated }}</p>
-    <h2>Request deletion</h2>
-    <p>Email <a href="mailto:{{ contact_email }}">{{ contact_email }}</a> with the Instagram username and the InstaStoryGo page URL related to your request. Do not include passwords, access tokens, or other credentials.</p>
-    <p>The operator will review the request and remove matching lookup-history rows and cached profile data from the app's local databases. The app does not automatically delete data when an email is sent, and a new lookup may create new records.</p>
-    <h2>What this request covers</h2>
-    <p>This process applies to matching lookup history and cached profile data held by InstaStoryGo. It cannot remove information held by Meta/Instagram, a third-party provider that may be enabled for the service, Render, or other services outside InstaStoryGo's app databases.</p>
-    <h2>Other data stored in your browser</h2>
-    <p>Recent usernames are kept in your browser's localStorage. Clear them using the site's recent-lookups control when available, or clear this site's local storage in your browser settings.</p>
-    <h2>Disconnecting Instagram</h2>
-    <p>If you are the Instagram account connected by the service operator through OAuth, the operator can disconnect it through the app. If the service uses an environment-supplied token, the operator must remove or replace it in deployment configuration. You may also revoke the app's access in Instagram/Meta settings. This is separate from deletion of lookup records.</p>
-    <p style="margin-top:26px"><a class="btn btn-ghost" href="/{{ lang }}/">← Back to InstaStoryGo</a></p>
+    {% if page_heading == "Deletion Request Confirmed" %}
+    <h2>Meta deletion callback received</h2>
+    <p>Meta's signed data-deletion callback was accepted. InstaStoryGo has removed the matching connected Instagram account records, stored access tokens, and related evidence handled by that callback.</p>
+    <p>This confirmation does not mean that a separate InstaStoryGo login, creator or brand workspace, collaboration, billing record, or information held by Meta or hosting providers has also been deleted. For those records, contact the privacy address below so the request can be verified and handled separately.</p>
+    {% else %}
+    <h2>Request deletion of your InstaStoryGo data</h2>
+    <p>To request deletion of an InstaStoryGo login and associated creator or brand workspace data, collaboration records, connected Instagram data, or lookup history, email <a href="mailto:{{ contact_email }}">{{ contact_email }}</a>. Use the subject “InstaStoryGo data deletion”. Include the email address used for your InstaStoryGo account and enough information to identify the workspace. Do not send passwords, access tokens, or identity documents unless a verified support process specifically requests them.</p>
+    <p>The operator will verify that the request is authorised, identify the records associated with the account, and respond about the deletion process. Some records may need to be retained where required for security, fraud prevention, legal compliance, or the resolution of financial transactions. The app does not claim that sending an email automatically deletes data.</p>
+    <h2>Disconnect Instagram access</h2>
+    <p>If you can sign in, use the Instagram disconnect control in your workspace. You can also revoke InstaStoryGo's access from your Meta or Instagram account settings. Disconnecting or revoking access stops the app's authorised connection; it is not the same as deleting your InstaStoryGo login or all workspace records.</p>
+    <h2>Meta data-deletion callback</h2>
+    <p>When Meta sends a valid signed data-deletion callback, InstaStoryGo removes the matching connected Instagram account records, stored access tokens, and related evidence handled by that callback. This callback does not by itself delete a separate InstaStoryGo login or every workspace, collaboration, billing, or audit record.</p>
+    <h2>Information held by other services</h2>
+    <p>This request cannot directly delete information held by Meta/Instagram, the hosting provider, payment providers, or other independent service providers. Those providers handle requests under their own policies.</p>
+    {% endif %}
+    <h2>Privacy contact</h2>
+    <p>For deletion requests and questions, email <a href="mailto:{{ contact_email }}">{{ contact_email }}</a>. Please do not include passwords, access tokens, or other credentials.</p>
+    <p style="margin-top:26px"><a class="btn btn-ghost" href="/en/">← Back to InstaStoryGo</a></p>
   </div>
 </main>
 {% endblock %}

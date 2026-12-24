@@ -81,10 +81,10 @@ class EvidenceTests(unittest.TestCase):
 
 class InstagramTests(unittest.TestCase):
     def test_authorize_url_contains_required_parts(self):
-        url = authorize_url("app123", "https://x/cb", "state123")
+        url = authorize_url("app123", "https://x/cb", "state123", "config456")
         self.assertIn("client_id=app123", url)
         self.assertIn("state=state123", url)
-        self.assertIn("instagram_business_basic", url)
+        self.assertIn("config_id=config456", url)
 
     def test_code_exchange_error_is_raised(self):
         client = FakeClient({"access_token": {"error": "bad"}})
@@ -94,15 +94,15 @@ class InstagramTests(unittest.TestCase):
 
     def test_sync_records_verified_metrics(self):
         client = FakeClient({
-            "graph.instagram.com/me": {"username": "alpha", "followers_count": 1200},
-            "/me/media": {"data": [{"id": "m1", "like_count": 10, "comments_count": 2,
+            "graph.facebook.com/v27.0/178": {"id": "178", "username": "alpha", "followers_count": 1200},
+            "/178/media": {"data": [{"id": "m1", "like_count": 10, "comments_count": 2,
                                     "timestamp": "2026-01-01T10:00:00+0000"}]},
-            "/me/insights": {"data": [{"name": "reach", "values": [{"value": 300}]}]},
+            "/178/insights": {"data": [{"name": "reach", "values": [{"value": 300}]}]},
         })
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             store = EvidenceStore(Path(tmp) / "e.db")
             stack.callback(store._db.close)
-            result = sync_account(client, "token", store, "creator", 1)
+            result = sync_account(client, "token", store, "creator", 1, "178")
             self.assertEqual(result["metrics"]["followers"], 1200)
             self.assertEqual(result["metrics"]["reach"], 300)
             self.assertEqual(store.latest("creator", 1, "followers")["source_label"], "API_VERIFIED")

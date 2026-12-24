@@ -127,7 +127,7 @@ class MediaInsightTests(unittest.TestCase):
         evidence = EvidenceStore(Path(tmp.name) / "e.db")
         self.addCleanup(evidence._db.close)
         client = RouteClient([
-            ("/me/media", {"data": [
+            ("/178/media", {"data": [
                 {"id": "m1", "media_type": "REELS", "like_count": 10, "comments_count": 2,
                  "timestamp": "2026-01-01T00:00:00+0000"},
                 {"id": "m2", "media_type": "IMAGE", "like_count": 4, "comments_count": 1,
@@ -135,11 +135,11 @@ class MediaInsightTests(unittest.TestCase):
             ("/m1/insights", {"data": [{"name": "reach", "values": [{"value": 900}]},
                                        {"name": "impressions", "values": [{"value": 1500}]}]}),
             ("/m2/insights", {"data": [{"name": "reach", "values": [{"value": 300}]}]}),
-            ("/me/insights", {"data": []}),
-            ("/me", {"user_id": "178", "username": "reachuser", "account_type": "MEDIA_CREATOR",
+            ("/178/insights", {"data": []}),
+            ("/178", {"id": "178", "user_id": "178", "username": "reachuser", "account_type": "MEDIA_CREATOR",
                      "followers_count": 5000, "follows_count": 100, "media_count": 2}),
         ])
-        result = sync_account(client, "token", evidence, "creator", 77)
+        result = sync_account(client, "token", evidence, "creator", 77, "178")
         self.assertEqual(result["per_post_metrics"], 3)
         self.assertEqual(evidence.media_metric("creator", 77, "m1"), 900.0)
         self.assertEqual(evidence.media_metric("creator", 77, "m2", "impressions"), None)
@@ -154,14 +154,14 @@ class MediaInsightTests(unittest.TestCase):
         evidence = EvidenceStore(Path(tmp.name) / "e.db")
         self.addCleanup(evidence._db.close)
         client = RouteClient([
-            ("/me/media", {"data": [{"id": "m9", "media_type": "IMAGE", "like_count": 1,
+            ("/179/media", {"data": [{"id": "m9", "media_type": "IMAGE", "like_count": 1,
                                      "comments_count": 0, "timestamp": "2026-01-01T00:00:00+0000"}]}),
             ("/m9/insights", {"error": {"message": "unsupported"}}),
-            ("/me/insights", {"data": []}),
-            ("/me", {"user_id": "179", "username": "noreach", "followers_count": 10,
+            ("/179/insights", {"data": []}),
+            ("/179", {"id": "179", "user_id": "179", "username": "noreach", "followers_count": 10,
                      "media_count": 1}),
         ])
-        sync_account(client, "token", evidence, "creator", 78)
+        sync_account(client, "token", evidence, "creator", 78, "179")
         report = content_report(evidence, "creator", 78)
         self.assertFalse(report["reach_available"])
         self.assertIn("not returned", report["note"])
@@ -383,7 +383,7 @@ class MetaErrorTests(unittest.TestCase):
         from app.instagram import InstagramError
         account = webapp.social.connect("creator", 900, "1789", "authfail", "MEDIA_CREATOR",
                                         "token-value")
-        stub = RouteStub([("/me", {"error": {"message": "Invalid token", "code": 190}}, 401)])
+        stub = RouteStub([("/v27.0/1789", {"error": {"message": "Invalid token", "code": 190}}, 401)])
         with self.assertRaises(InstagramError) as caught:
             webapp.sync_one(account, client=stub)
         self.assertTrue(caught.exception.auth_failed)
@@ -398,11 +398,11 @@ class MetaErrorTests(unittest.TestCase):
         account = webapp.social.connect("creator", 901, "1790", "ratelimit", "MEDIA_CREATOR",
                                         "token-value")
         stub = RouteStub([
-            ("/me/media", {"data": [{"id": "m1", "media_type": "IMAGE", "like_count": 1,
+            ("/1790/media", {"data": [{"id": "m1", "media_type": "IMAGE", "like_count": 1,
                                      "comments_count": 0,
                                      "timestamp": "2026-01-01T00:00:00+0000"}]}, 200),
             ("/m1/insights", {"error": {"message": "too many", "code": 4}}, 429),
-            ("/me", {"user_id": "1790", "username": "ratelimit", "followers_count": 10,
+            ("/1790", {"id": "1790", "user_id": "1790", "username": "ratelimit", "followers_count": 10,
                      "media_count": 1}, 200),
         ])
         with self.assertRaises(InstagramError) as caught:
