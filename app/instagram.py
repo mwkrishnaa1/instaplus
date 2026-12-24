@@ -141,7 +141,7 @@ def api_get(client: Any, path: str, token: str, params: dict[str, Any] | None = 
 
 
 def fetch_profile(client: Any, token: str, account_id: str) -> dict[str, Any]:
-    profile = api_get(client, account_id, token, {"fields": "id,username,name,account_type,followers_count,follows_count,media_count,profile_picture_url,biography,website"})
+    profile = api_get(client, account_id, token, {"fields": "id,username,name,followers_count,follows_count,media_count,profile_picture_url,biography,website"})
     profile.setdefault("user_id", profile.get("id", account_id))
     return profile
 
