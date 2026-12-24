@@ -189,12 +189,40 @@ class SocialStore:
                                (account_id,)).fetchone()
         return dict(row) if row else None
 
-    def account_by_ig_user_id(self, ig_user_id: str) -> dict[str, Any] | None:
-        row = self._db.execute(
-            "SELECT * FROM social_accounts WHERE ig_user_id=?",
+    def accounts_by_ig_user_id(self, ig_user_id: str) -> list[dict[str, Any]]:
+        """Return every owner record for an Instagram identity.
+
+        A single Instagram identity can be connected in more than one workspace;
+        Meta callbacks must process all matching records, not an arbitrary first row.
+        """
+        rows = self._db.execute(
+            "SELECT * FROM social_accounts WHERE ig_user_id=? ORDER BY id",
             (ig_user_id,),
-        ).fetchone()
-        return dict(row) if row else None
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def revoke_account(self, account_id: int) -> bool:
+        """Revoke one account and all active tokens without deleting its history."""
+        now = int(time.time())
+        with atomic(self._db):
+            cursor = self._db.execute(
+                "UPDATE social_accounts SET status='REVOKED' WHERE id=?",
+                (account_id,),
+            )
+            self._db.execute(
+                "UPDATE oauth_tokens SET revoked_at=? "
+                "WHERE account_id=? AND revoked_at IS NULL",
+                (now, account_id),
+            )
+        return getattr(cursor, "rowcount", 0) == 1
+
+    def delete_account(self, account_id: int) -> bool:
+        """Permanently remove an account, its encrypted tokens and sync history."""
+        with atomic(self._db):
+            self._db.execute("DELETE FROM oauth_tokens WHERE account_id=?", (account_id,))
+            self._db.execute("DELETE FROM instagram_sync_logs WHERE account_id=?", (account_id,))
+            cursor = self._db.execute("DELETE FROM social_accounts WHERE id=?", (account_id,))
+        return getattr(cursor, "rowcount", 0) == 1
 
     def connected_accounts(self) -> list[dict[str, Any]]:
         rows = self._db.execute(
