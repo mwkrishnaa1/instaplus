@@ -371,6 +371,14 @@ class MarketStore:
         return [dict(r) for r in self._db.execute(
             "SELECT * FROM deliverables WHERE collaboration_id=? ORDER BY id", (collab_id,)).fetchall()]
 
+    def deliverable(self, deliverable_id: int) -> dict[str, Any] | None:
+        return _row(self._db.execute(
+            "SELECT d.*, co.campaign_id, c.brand_id FROM deliverables d "
+            "JOIN collaborations co ON co.id=d.collaboration_id "
+            "JOIN campaigns c ON c.id=co.campaign_id WHERE d.id=?",
+            (deliverable_id,),
+        ).fetchone())
+
     def approve_deliverable(self, deliverable_id: int) -> None:
         with self._lock:
             self._db.execute("UPDATE deliverables SET status='APPROVED', approved_at=? WHERE id=?",
