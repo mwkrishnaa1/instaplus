@@ -848,17 +848,9 @@ def sync_one(account: dict[str, Any], client: Any = None) -> dict[str, Any]:
     media_count = 0
     with (httpx.Client(timeout=30) if client is None else _nullcontext(client)) as active_client:
         token = social.token(account["id"])
-        if token is None and web.settings.meta_app_secret:
-            stale = social.token(account["id"], allow_expired=True)
-            if stale:
-                try:
-                    body = refresh_token(active_client, stale)
-                    token = body["access_token"]
-                    social.replace_token(account["id"], token,
-                                         int(time.time()) + int(body.get("expires_in", 0) or 0)
-                                         or None)
-                except InstagramError:
-                    token = None
+        # Unified Login returns a Business Integration System User token.
+        # Do not send it through the legacy Instagram Login refresh endpoint;
+        # when Meta marks it expired, require a fresh Unified Login grant.
         if token is None:
             social.mark_sync(account["id"], "FAILED", "token expired or revoked")
             social.finish_sync(log_id, "FAILED", "token expired or revoked")
