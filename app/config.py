@@ -73,6 +73,7 @@ class Settings:
     meta_app_id: str
     meta_app_secret: str
     meta_redirect_uri: str
+    meta_login_config_id: str
     meta_token_encryption_key: str
     meta_graph_version: str
     third_party_url: str
@@ -152,6 +153,7 @@ def get_settings() -> Settings:
         meta_app_id=os.getenv("META_APP_ID", "").strip(),
         meta_app_secret=os.getenv("META_APP_SECRET", "").strip(),
         meta_redirect_uri=os.getenv("META_REDIRECT_URI", "").strip(),
+        meta_login_config_id=os.getenv("META_LOGIN_CONFIG_ID", "").strip(),
         meta_token_encryption_key=os.getenv(
             "META_TOKEN_ENCRYPTION_KEY",
             os.getenv("TOKEN_ENCRYPTION_KEY", ""),
