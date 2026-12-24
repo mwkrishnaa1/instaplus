@@ -241,6 +241,13 @@ class SocialStore:
         self._db.execute("UPDATE social_accounts SET status=? WHERE id=?", (status, account_id))
         self._db.commit()
 
+    def mark_queued(self, account_id: int) -> None:
+        """Record queue state without pretending a sync has already run."""
+        self._db.execute(
+            "UPDATE social_accounts SET last_sync_status='QUEUED', last_sync_error=''"
+            " WHERE id=?", (account_id,))
+        self._db.commit()
+
     def mark_sync(self, account_id: int, status: str, error: str = "") -> None:
         self._db.execute(
             "UPDATE social_accounts SET last_synced_at=?, last_sync_status=?, last_sync_error=?"
