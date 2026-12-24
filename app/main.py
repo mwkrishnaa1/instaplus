@@ -1242,8 +1242,8 @@ async def data_deletion_page(request: Request) -> HTMLResponse:
             page_heading="Data Deletion Instructions",
             page_title="Data Deletion Instructions · InstaStoryGo",
             page_description=(
-                "How to request deletion of lookup history and cached profile data "
-                "held by InstaStoryGo."
+                "How to request deletion of an InstaStoryGo login, creator or brand workspace "
+                "data, connected Instagram data, and lookup history."
             ),
             canonical=canonical,
             alternates=[],
