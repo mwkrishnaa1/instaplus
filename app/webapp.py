@@ -653,11 +653,15 @@ async def deliverable_approve(request: Request, deliverable_id: int) -> Response
     user = current_user(request)
     if user is None or user["role"] != "brand":
         return go("/login")
+    deliverable = market.deliverable(deliverable_id)
+    brand = market.brand_by_user(user["id"])
+    if deliverable is None or brand is None or int(deliverable["brand_id"]) != int(brand["id"]):
+        return go("/app/")
     form = await request.form()
     if _check_csrf(request, form):
         market.approve_deliverable(deliverable_id)
         market.audit(user["id"], "deliverable_approved", "deliverable", deliverable_id)
-    return go(str(form.get("next") or "/app/"))
+    return go(f"/app/collaborations/{deliverable['collaboration_id']}")
 
 
 @router.post("/app/collaborations/{collab_id}/payment")
@@ -689,6 +693,10 @@ async def attribution_set(request: Request, collab_id: int) -> Response:
     user = current_user(request)
     if user is None or user["role"] != "brand":
         return go("/login")
+    collab = market.collaboration(collab_id)
+    brand = market.brand_by_user(user["id"])
+    if collab is None or brand is None or int(collab["brand_id"]) != int(brand["id"]):
+        return go("/app/")
     form = await request.form()
     if _check_csrf(request, form):
         try:
