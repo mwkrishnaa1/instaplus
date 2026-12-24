@@ -1455,6 +1455,8 @@ async def instagram_page(request: Request) -> Response:
                   configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret and web.settings.meta_login_config_id),
                   coverage=evidence.coverage(kind, owner_id) if owner_id else {},
                   media=media, token_status=token_status, sync_history=sync_history,
+                  profile_metrics={name: (evidence.latest(kind, owner_id, name) or {}).get("value")
+                                   for name in ("followers", "following", "media_count")},
                   profile_ready=bool(owner_id), error="")
 
 
