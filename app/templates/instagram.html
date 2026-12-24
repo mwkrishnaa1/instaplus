@@ -114,17 +114,18 @@
       {% else %}{{ empty('No sync history', 'The first sync result will appear here.', 'refresh') }}{% endif %}
     </section>
     {% endif %}
-    {% elif not profile_ready %}
+    {% endif %}
+    {% if not account and not profile_ready %}
     <div class="empty" style="padding:26px 10px">
       <span class="empty-icon">{{ icon('user', 22) }}</span>
       <h3>Create your profile first</h3>
       <p>A workspace profile is needed before an Instagram account can be attached.</p>
       <a class="btn btn-primary btn-sm" href="/app/">Go to dashboard</a>
     </div>
-    {% elif not configured %}
+    {% elif not account and not configured %}
     <div class="alert alert-warn">{{ icon('alert', 16) }}<span>Instagram is not configured on this server. An administrator must set META_APP_ID and META_APP_SECRET, and Meta must approve the app for the requested permissions.</span></div>
     <a class="btn btn-primary" href="/app/instagram/connect">Try connection</a>
-    {% else %}
+    {% elif not account %}
     <p class="muted" style="font-size:.88rem">Connect your Instagram professional account to import authorised profile, media and insight data. Meta controls which fields the app may request.</p>
     <a class="btn btn-primary" href="/app/instagram/connect">{{ icon('instagram', 15) }} Connect Instagram</a>
     {% endif %}
