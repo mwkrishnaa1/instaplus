@@ -29,7 +29,6 @@ from .instagram import (
     InstagramError,
     authorize_url,
     exchange_code,
-    long_lived_token,
     refresh_token,
     sync_account,
 )
@@ -864,7 +863,7 @@ def sync_one(account: dict[str, Any], client: Any = None) -> dict[str, Any]:
             social.finish_sync(log_id, "FAILED", "token expired or revoked")
             raise InstagramError("token expired or revoked")
         try:
-            result = sync_account(active_client, token, evidence, account["owner_type"], account["owner_id"])
+            result = sync_account(active_client, token, evidence, account["owner_type"], account["owner_id"], str(account["ig_user_id"]))
         except InstagramError as exc:
             social.mark_sync(account["id"], "FAILED", exc.reconnect_hint)
             social.finish_sync(log_id, "FAILED", exc.reconnect_hint)
@@ -1460,7 +1459,7 @@ async def instagram_page(request: Request) -> Response:
     sync_history = social.sync_history(account["id"]) if account else []
     media = evidence.media(kind, owner_id, 25) if owner_id else []
     return render(request, "instagram.html", account=account,
-                  configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret),
+                  configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret and web.settings.meta_login_config_id),
                   coverage=evidence.coverage(kind, owner_id) if owner_id else {},
                   media=media, token_status=token_status, sync_history=sync_history,
                   profile_ready=bool(owner_id), error="")
@@ -1475,11 +1474,11 @@ async def instagram_connect(request: Request) -> Response:
     if not owner_id:
         return go("/app/instagram")
     web = _web()
-    if not (web.settings.meta_app_id and web.settings.meta_app_secret):
+    if not (web.settings.meta_app_id and web.settings.meta_app_secret and web.settings.meta_login_config_id):
         return render(request, "instagram.html", account=None, configured=False,
                       coverage={}, profile_ready=True,
                       error="Instagram is not configured on this deployment. "
-                            "META_APP_ID and META_APP_SECRET are missing.")
+                            "META_APP_ID, META_APP_SECRET or META_LOGIN_CONFIG_ID is missing.")
     if key_is_default():
         return render(request, "instagram.html", account=None, configured=False,
                       coverage={}, profile_ready=True,
@@ -1491,7 +1490,7 @@ async def instagram_connect(request: Request) -> Response:
         return render(request, "instagram.html", account=None, configured=True,
                       coverage={}, profile_ready=True,
                       error="META_REDIRECT_URI must be an approved HTTPS URL or local HTTP URL.")
-    return RedirectResponse(authorize_url(web.settings.meta_app_id, redirect_uri, state),
+    return RedirectResponse(authorize_url(web.settings.meta_app_id, redirect_uri, state, web.settings.meta_login_config_id),
                             status_code=303)
 
 
@@ -1523,21 +1522,22 @@ async def instagram_callback(request: Request, code: str = "", state: str = "",
             token_body = exchange_code(client, web.settings.meta_app_id,
                                        web.settings.meta_app_secret,
                                        redirect_uri, code)
-            short = token_body["access_token"]
-            try:
-                long_body = long_lived_token(client, web.settings.meta_app_secret, short)
-                token, expires_in = long_body["access_token"], long_body.get("expires_in")
-            except InstagramError:
-                token, expires_in = short, None
-            result = sync_account(client, token, evidence, pending["owner_type"],
-                                  pending["owner_id"])
+            token = token_body["access_token"]
+            assigned = assigned_instagram_accounts(client, token)
+            if not assigned:
+                raise InstagramError("No Instagram account was shared in the Meta login configuration")
+            if len(assigned) != 1:
+                raise InstagramError("More than one Instagram account was shared; configure exactly one account for this workspace connection")
+            selected = assigned[0]
+            instagram_id = str(selected.get("id") or "")
+            if not instagram_id:
+                raise InstagramError("Meta returned an assigned Instagram account without an ID")
+            result = sync_account(client, token, evidence, pending["owner_type"], pending["owner_id"], instagram_id)
             profile = result.get("profile", {})
-            account = social.connect(
-                pending["owner_type"], pending["owner_id"],
-                str(profile.get("user_id") or token_body.get("user_id", "")),
-                str(profile.get("username", "")), str(profile.get("account_type", "PROFESSIONAL")),
-                token, "instagram_business_basic,instagram_business_manage_insights",
-                int(time.time()) + int(expires_in) if expires_in else None)
+            account = social.connect(pending["owner_type"], pending["owner_id"], instagram_id,
+                str(profile.get("username") or selected.get("username") or ""),
+                str(profile.get("account_type", "PROFESSIONAL")), token,
+                "instagram_basic,instagram_manage_insights", None)
             social.mark_sync(account["id"], "OK")
     except (InstagramError, KeyError, httpx.HTTPError):
         return render(request, "instagram.html", account=None, configured=True, coverage={},
